@@ -137,6 +137,15 @@ Check `decodedChunks` and `decodedBytes` in each layer's completion log.
 To disable decoding, use the original version 1 plan and remove
 `max_decoded_bytes`.
 
+### Regular cache files
+
+On Linux, `no_poll = true` in `[directory_cache]` opens blocking file
+descriptors directly for the disk cache. It avoids unsuccessful poll
+registration for each regular file and refuses to follow a symlink at
+the final path component. Temporary writes still use exclusive creation
+and rename. This option applies to the entire daemon. Leave it off
+unless measurements on the target filesystem justify enabling it.
+
 ## Requirements
 
 - containerd: Release binaries are available on https://github.com/containerd/containerd/releases.

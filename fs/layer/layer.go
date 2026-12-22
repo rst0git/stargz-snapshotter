@@ -244,6 +244,7 @@ func newCache(root string, cacheType string, cfg config.Config) (cache.BlobCache
 		cachePath,
 		cache.DirectoryCacheConfig{
 			SyncAdd:      dcc.SyncAdd,
+			NoPoll:       dcc.NoPoll,
 			DataCache:    dCache,
 			FdCache:      fCache,
 			BufPool:      bufPool,

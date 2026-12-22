@@ -146,6 +146,9 @@ type BlobConfig struct {
 
 // DirectoryCacheConfig is configuration for the disk-based cache.
 type DirectoryCacheConfig struct {
+	// NoPoll opens regular cache files without registering them for polling.
+	NoPoll bool `toml:"no_poll" json:"no_poll"`
+
 	// MaxLRUCacheEntry is the number of entries of LRU cache to cache data on memory. Default is 10.
 	MaxLRUCacheEntry int `toml:"max_lru_cache_entry" json:"max_lru_cache_entry"`
 

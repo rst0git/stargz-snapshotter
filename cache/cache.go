@@ -18,6 +18,7 @@ package cache
 
 import (
 	"bytes"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -47,6 +48,9 @@ type DirectoryCacheConfig struct {
 
 	// On Add, wait until the data is fully written to the cache directory.
 	SyncAdd bool
+
+	// NoPoll opens regular cache files without registering them for polling.
+	NoPoll bool
 
 	// DataCache is an on-memory cache of the data.
 	// OnEvicted will be overridden and replaced for internal use.
@@ -177,6 +181,7 @@ func NewDirectoryCache(directory string, config DirectoryCacheConfig) (BlobCache
 		wipDirectory: wipdir,
 		bufPool:      bufPool,
 		direct:       config.Direct,
+		noPoll:       config.NoPoll,
 		fadvDontNeed: config.FadvDontNeed,
 	}
 	dc.syncAdd = config.SyncAdd
@@ -194,6 +199,7 @@ type directoryCache struct {
 	bufPool *sync.Pool
 
 	syncAdd      bool
+	noPoll       bool
 	direct       bool
 	fadvDontNeed bool
 
@@ -238,7 +244,7 @@ func (dc *directoryCache) Get(key string, opts ...Option) (Reader, error) {
 	// Open the cache file and read the target region
 	// TODO: If the target cache is write-in-progress, should we wait for the completion
 	//       or simply report the cache miss?
-	file, err := os.Open(dc.cachePath(key))
+	file, err := dc.openFile(dc.cachePath(key))
 	if err != nil {
 		return nil, fmt.Errorf("failed to open blob file for %q: %w", key, err)
 	}
@@ -397,7 +403,39 @@ func (dc *directoryCache) cachePath(key string) string {
 	return filepath.Join(dc.directory, key[:2], key)
 }
 
+func (dc *directoryCache) openFile(path string) (*os.File, error) {
+	if !dc.noPoll {
+		return os.Open(path)
+	}
+	return openCacheFile(path, unix.O_RDONLY)
+}
+
+// Regular files cannot be registered with epoll. Pass a blocking descriptor
+// to os.NewFile so that opening each cache block avoids that attempt.
+func openCacheFile(path string, flags int) (*os.File, error) {
+	for {
+		fd, err := unix.Openat(unix.AT_FDCWD, path, flags|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return nil, &os.PathError{Op: "openat", Path: path, Err: err}
+		}
+		return os.NewFile(uintptr(fd), path), nil
+	}
+}
+
 func (dc *directoryCache) wipFile(key string) (*os.File, error) {
+	if dc.noPoll {
+		for range 8 {
+			path := filepath.Join(dc.wipDirectory, "chunk-"+rand.Text())
+			f, err := openCacheFile(path, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL)
+			if !errors.Is(err, os.ErrExist) {
+				return f, err
+			}
+		}
+		return nil, fmt.Errorf("create temporary cache file: %w", os.ErrExist)
+	}
 	return os.CreateTemp(dc.wipDirectory, key+"-*")
 }
 
