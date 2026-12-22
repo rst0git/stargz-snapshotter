@@ -604,6 +604,31 @@ func positive(n int64) int64 {
 	return n
 }
 
+// Use one write for a typical planned cache block, even when the HTTP
+// response arrives in smaller pieces. Stream larger blocks as before.
+const prefetchBufferSize = 64 << 10
+
+var prefetchBuffers = sync.Pool{
+	New: func() any { return new([prefetchBufferSize]byte) },
+}
+
+func copyChunk(w io.Writer, r io.Reader, size int64, prefetch bool) error {
+	if !prefetch || size <= 0 || size > prefetchBufferSize {
+		_, err := io.CopyN(w, r, size)
+		return err
+	}
+	b := prefetchBuffers.Get().(*[prefetchBufferSize]byte)
+	defer prefetchBuffers.Put(b)
+	if _, err := io.ReadFull(r, b[:size]); err != nil {
+		return err
+	}
+	n, err := w.Write(b[:size])
+	if err == nil && int64(n) != size {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
 // cacheChunkData handles caching of chunk data
 func (b *blob) cacheChunkData(chunk region, r io.Reader, fr fetcher, allData map[region]io.Writer, fetched map[region]bool, opts *options) error {
 	id := fr.genID(chunk)
@@ -618,7 +643,7 @@ func (b *blob) cacheChunkData(chunk region, r io.Reader, fr fetcher, allData map
 		w = io.MultiWriter(w, allData[chunk])
 	}
 
-	if _, err := io.CopyN(w, r, chunk.size()); err != nil {
+	if err := copyChunk(w, r, chunk.size(), opts.rangePrefetch); err != nil {
 		cw.Abort()
 		return fmt.Errorf("failed to write chunk data: %w", err)
 	}

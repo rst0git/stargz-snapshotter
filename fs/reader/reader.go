@@ -233,6 +233,15 @@ func (vr *VerifiableReader) cacheWithReader(ctx context.Context, currentDepth in
 // MaxPrefetchChunkSize limits the decoded buffer held by each prefetch slot.
 const MaxPrefetchChunkSize = 4 << 20
 
+type chunkDecoder struct {
+	input  *bufio.Reader
+	stream gzip.Reader
+}
+
+var chunkDecoders = sync.Pool{
+	New: func() any { return &chunkDecoder{input: bufio.NewReaderSize(nil, 256<<10)} },
+}
+
 // CacheGzipChunk fills one verified cache entry from an independent gzip
 // member. Only the verified TOC can supply the chunk digest and cache key.
 func (vr *VerifiableReader) CacheGzipChunk(id uint32, offset, size int64, src io.Reader) error {
@@ -253,8 +262,15 @@ func (vr *VerifiableReader) CacheGzipChunk(id uint32, offset, size int64, src io
 	}
 
 	// Read only this member, even when a tar header follows it.
-	r, err := gzip.NewReader(src)
-	if err != nil {
+	decoder := chunkDecoders.Get().(*chunkDecoder)
+	defer func() {
+		// The section reader captures the layer and its context.
+		decoder.input.Reset(nil)
+		chunkDecoders.Put(decoder)
+	}()
+	decoder.input.Reset(src)
+	r := &decoder.stream
+	if err := r.Reset(decoder.input); err != nil {
 		return err
 	}
 	defer r.Close()

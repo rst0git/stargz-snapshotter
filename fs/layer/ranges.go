@@ -17,7 +17,6 @@
 package layer
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -307,7 +306,7 @@ func (l *layer) decodeChunk(ctx context.Context, c decodeChunk) error {
 		return l.blob.ReadAt(b, off, remote.WithCacheOnly(), remote.WithCacheOpts(cache.Direct()))
 	})
 	src := io.NewSectionReader(local, c.CompressedOffset, c.CompressedSize)
-	return l.verifiableReader.CacheGzipChunk(id, c.Offset, c.Size, bufio.NewReaderSize(src, int(min(c.CompressedSize, 256<<10))))
+	return l.verifiableReader.CacheGzipChunk(id, c.Offset, c.Size, src)
 }
 
 func prefetchAll[T any](ctx context.Context, p *rangePlans, spans []T, cache func(context.Context, T) error) error {

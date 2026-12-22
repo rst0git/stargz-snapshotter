@@ -89,6 +89,9 @@ func TestCacheGzipChunkVerification(t *testing.T) {
 	if err := vr.CacheGzipChunk(id, 0, 6, &src); err == nil || len(dst.(*cache.MemoryCache).Membuf) != 0 {
 		t.Fatal("published a chunk with a mismatched digest")
 	}
+	if err := vr.CacheGzipChunk(id, 0, 6, bytes.NewBufferString("bad header")); err == nil {
+		t.Fatal("expected a gzip error")
+	}
 	f, err := verified.OpenFile(id)
 	if err != nil {
 		t.Fatal(err)

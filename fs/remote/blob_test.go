@@ -935,6 +935,24 @@ func TestReadAtCacheOnly(t *testing.T) {
 	}
 }
 
+func TestPlannedBlockCopy(t *testing.T) {
+	for _, size := range []int{1, prefetchBufferSize, prefetchBufferSize + 1} {
+		payload := bytes.Repeat([]byte("a"), size)
+		src := bytes.NewReader(append(payload, 'b'))
+		var dst bytes.Buffer
+		if err := copyChunk(&dst, src, int64(size), true); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(dst.Bytes(), payload) || src.Len() != 1 {
+			t.Fatalf("wrong block boundary for %d bytes", size)
+		}
+	}
+	var dst bytes.Buffer
+	if err := copyChunk(&dst, strings.NewReader("x"), 2, true); err == nil || dst.Len() != 0 {
+		t.Fatal("wrote a truncated prefetch block")
+	}
+}
+
 func TestRangePrefetchSkipsCachedChunks(t *testing.T) {
 	data := []byte(sampleData1)
 	var requests []string
