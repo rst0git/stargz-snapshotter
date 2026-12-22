@@ -24,6 +24,7 @@ package remote
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -33,6 +34,7 @@ import (
 	"net/textproto"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -900,8 +902,78 @@ func TestTraceCompressedMisses(t *testing.T) {
 	if err := json.Unmarshal(rows[1], &event); err != nil {
 		t.Fatal(err)
 	}
-	if event.Kind != "fetch" || event.Layer != b.digest || event.Misses != 2 || event.Size != 6 ||
+	if event.Kind != "fetch" || event.Layer != b.digest || event.Misses != 2 || event.Size != 6 || event.ChunkSize != 3 ||
 		len(event.Ranges) != 1 || event.Ranges[0] != (readtrace.Range{Offset: 0, Size: 6}) {
 		t.Fatalf("unexpected fetch: %+v", event)
+	}
+}
+
+func TestRangePrefetchSkipsCachedChunks(t *testing.T) {
+	data := []byte(sampleData1)
+	var requests []string
+	server := multiRoundTripper(t, data, allowMultiRange(false))
+	b := makeTestBlob(t, int64(len(data)), 3, 6, func(r *http.Request) *http.Response {
+		requests = append(requests, r.Header.Get("Range"))
+		return server(r)
+	})
+	defer b.Close()
+	if err := b.Cache(3, 3); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := b.Cache(0, b.size, WithRangePrefetch(t.Context())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkRead(t, data, b, 0, b.size)
+	if !slices.Equal(requests, []string{"bytes=3-5", "bytes=0-2", "bytes=6-9"}) {
+		t.Fatalf("unexpected ranges: %v", requests)
+	}
+}
+
+func TestRangePrefetchRejectsFullResponse(t *testing.T) {
+	data := []byte(sampleData1)
+	server := multiRoundTripper(t, data)
+	body := bytes.NewReader(data)
+	b := makeTestBlob(t, int64(len(data)), 3, 0, func(r *http.Request) *http.Response {
+		if r.Header.Get("Range") == "bytes=0-2" {
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Length": {strconv.Itoa(len(data))}}, Body: io.NopCloser(body)}
+		}
+		return server(r)
+	})
+	defer b.Close()
+	if err := b.Cache(0, 3, WithRangePrefetch(t.Context())); err == nil || body.Len() != len(data) || b.FetchedSize() != 0 {
+		t.Fatalf("unexpected full download: %v, %d remaining", err, body.Len())
+	}
+	// The same response remains usable by the normal lazy read path.
+	checkRead(t, data[:3], b, 0, 3)
+}
+
+func TestRangePrefetchCancellationIsLocal(t *testing.T) {
+	data := []byte(sampleData1)
+	server := multiRoundTripper(t, data)
+	started := make(chan struct{})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	b := makeTestBlob(t, int64(len(data)), 3, 0, func(r *http.Request) *http.Response {
+		if r.Context() == ctx {
+			close(started)
+			<-ctx.Done()
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}
+		}
+		return server(r)
+	})
+	defer b.Close()
+	done := make(chan error, 1)
+	go func() { done <- b.Cache(0, 3, WithRangePrefetch(ctx)) }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("prefetch never started")
+	}
+	checkRead(t, data[:3], b, 0, 3)
+	cancel()
+	if err := <-done; err == nil {
+		t.Fatal("prefetch did not report failure")
 	}
 }

@@ -40,15 +40,16 @@ type Range struct {
 // Event describes one completed file read or one fetch, possibly multipart.
 // Offsets for file reads are relative to the uncompressed file.
 type Event struct {
-	Kind     string        `json:"kind"`
-	Layer    digest.Digest `json:"layer"`
-	Start    int64         `json:"startNs"`
-	Duration int64         `json:"durationNs"`
-	Path     string        `json:"path,omitempty"`
-	Offset   int64         `json:"offset"`
-	Size     int64         `json:"size"`
-	Misses   int           `json:"misses,omitempty"`
-	Ranges   []Range       `json:"ranges,omitempty"`
+	Kind      string        `json:"kind"`
+	Layer     digest.Digest `json:"layer"`
+	Start     int64         `json:"startNs"`
+	Duration  int64         `json:"durationNs"`
+	Path      string        `json:"path,omitempty"`
+	Offset    int64         `json:"offset"`
+	Size      int64         `json:"size"`
+	ChunkSize int64         `json:"chunkSize,omitempty"`
+	Misses    int           `json:"misses,omitempty"`
+	Ranges    []Range       `json:"ranges,omitempty"`
 }
 
 // Recorder belongs to one filesystem. Trace errors invalidate the recording,

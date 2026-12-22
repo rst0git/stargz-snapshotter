@@ -322,6 +322,9 @@ func (fs *filesystem) Mount(ctx context.Context, mountpoint string, labels map[s
 			return fmt.Errorf("invalid stargz layer: %w", err)
 		}
 		log.G(ctx).Debugf("verified")
+		if err := layer.PrefetchRanges(ctx, l); err != nil {
+			log.G(ctx).WithError(err).Warn("range prefetch incomplete, continuing with lazy reads")
+		}
 	} else if _, ok := labels[config.TargetSkipVerifyLabel]; ok && fs.allowNoVerification {
 		// If unverified layer is allowed, use it with warning.
 		// This mode is for legacy stargz archives which don't contain digests
