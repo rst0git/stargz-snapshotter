@@ -111,6 +111,32 @@ ordinary lazy reads available. The daemon never skips a required TOC
 check. Remove the table and restart the isolated instance to return to
 ordinary prefetching.
 
+### Decode frequently used chunks during prefetch
+
+Set `max_decoded_bytes` in `[range_prefetch]` to a positive per-plan
+limit to allow version 2 plans. The default accepts version 1 only.
+Both phases share the existing concurrency limit and layer deadline.
+The snapshotter finishes fetching each layer's ranges before decoding
+its selected chunks. An extra CPU burst and cache writes during mount
+can make a warm start slower. Compare both cold and warm starts.
+
+A version 2 plan adds a positive `decodedBytes` total and an optional
+`decode` array on each layer. Each entry gives a relative image `path`,
+the uncompressed chunk's file `offset` and `size`, and the gzip member's
+`compressedOffset` and `compressedSize` in the blob. Sort by compressed
+offset. Each member must fit inside one planned range. Use independent
+gzip members and chunks of at most 4 MiB. Count every selected chunk
+once, including hits. Keep the plan private because paths can identify
+the workload.
+
+The snapshotter reads these members only from the compressed cache.
+It checks the file boundaries and digest against the verified TOC
+before committing decoded content. A missing cache block or a failed
+verification stops the plan and leaves normal lazy reads available.
+Check `decodedChunks` and `decodedBytes` in each layer's completion log.
+To disable decoding, use the original version 1 plan and remove
+`max_decoded_bytes`.
+
 ## Requirements
 
 - containerd: Release binaries are available on https://github.com/containerd/containerd/releases.

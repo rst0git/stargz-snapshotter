@@ -714,7 +714,13 @@ func WithRangePrefetch(ctx context.Context) Option {
 	}
 }
 
+// WithCacheOnly makes ReadAt fail on a cache miss without contacting the registry.
+func WithCacheOnly() Option {
+	return func(opts *options) { opts.cacheOnly = true }
+}
+
 type options struct {
+	cacheOnly     bool
 	rangePrefetch bool
 	ctx           context.Context
 	cacheOpts     []cache.Option

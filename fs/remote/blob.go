@@ -331,8 +331,8 @@ func (b *blob) prepareChunksForRead(allRegion region, offset int64, p []byte, fr
 		)
 
 		// Try to read from cache first
-		if err := b.readFromCache(chunk, p[base:base+expectedSize], lowerUnread, fr, opts); err == nil {
-			return nil
+		if err := b.readFromCache(chunk, p[base:base+expectedSize], lowerUnread, fr, opts); err == nil || opts.cacheOnly {
+			return err
 		}
 
 		// We missed cache. Take it from remote registry.

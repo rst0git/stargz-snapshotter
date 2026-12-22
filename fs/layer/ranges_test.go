@@ -49,7 +49,7 @@ func testRangePlan() rangePlan {
 
 func TestRangePlanValidation(t *testing.T) {
 	p := testRangePlan()
-	if err := p.validate(p.ChunkSize, p.Bytes); err != nil {
+	if err := p.validate(p.ChunkSize, p.Bytes, 0); err != nil {
 		t.Fatal(err)
 	}
 	for name, change := range map[string]func(*rangePlan){
@@ -69,8 +69,37 @@ func TestRangePlanValidation(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			bad := testRangePlan()
 			change(&bad)
-			if bad.validate(p.ChunkSize, p.Bytes) == nil {
+			if bad.validate(p.ChunkSize, p.Bytes, 0) == nil {
 				t.Fatal("accepted invalid plan")
+			}
+		})
+	}
+}
+
+func TestDecodePlan(t *testing.T) {
+	plan := testRangePlan()
+	plan.Version, plan.DecodedBytes = 2, 6
+	spec := &plan.Layers[0]
+	good := decodeChunk{Path: "bin/app", Size: 6, CompressedOffset: 1, CompressedSize: 9}
+	spec.Decode = []decodeChunk{good}
+	if err := plan.validate(plan.ChunkSize, plan.Bytes, plan.DecodedBytes); err != nil {
+		t.Fatal(err)
+	}
+	if plan.validate(plan.ChunkSize, plan.Bytes, 0) == nil {
+		t.Fatal("decoded without opt-in")
+	}
+	for name, change := range map[string]func(*decodeChunk){
+		"path":      func(c *decodeChunk) { c.Path = "../other" },
+		"length":    func(c *decodeChunk) { c.Size-- },
+		"cross gap": func(c *decodeChunk) { c.CompressedSize++ },
+		"overflow":  func(c *decodeChunk) { c.CompressedOffset = math.MaxInt64 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := good
+			change(&bad)
+			spec.Decode = []decodeChunk{bad}
+			if plan.validate(plan.ChunkSize, plan.Bytes, plan.DecodedBytes) == nil {
+				t.Fatal("accepted invalid chunk")
 			}
 		})
 	}
@@ -110,7 +139,8 @@ func TestPrefetchRangesVerifiedTarget(t *testing.T) {
 	if got := r.rangePlans.images[p.Source][spec.Digest].planDigest; got != digest.FromBytes(data) {
 		t.Fatalf("wrong plan digest %s", got)
 	}
-	vr, err := reader.NewReader(mr, cache.NewMemoryCache(), spec.Digest)
+	decoded := cache.NewMemoryCache()
+	vr, err := reader.NewReader(mr, decoded, spec.Digest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,6 +165,38 @@ func TestPrefetchRangesVerifiedTarget(t *testing.T) {
 	if err := PrefetchRanges(t.Context(), ref); err != nil || blob.calledPrefetchOffset != 10 || blob.calledPrefetchSize != 10 {
 		t.Fatalf("missing planned fetch: %v", err)
 	}
+	id, _, err := mr.GetChild(mr.RootID(), "module")
+	if err != nil {
+		t.Fatal(err)
+	}
+	off, err := mr.GetOffset(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Version, p.Bytes, p.DecodedBytes = 2, sr.Size(), 6
+	spec.Ranges = []readtrace.Range{{Size: sr.Size()}}
+	spec.Decode = []decodeChunk{{Path: "module", Size: p.DecodedBytes, CompressedOffset: off, CompressedSize: sr.Size() - off}}
+	data, err = json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.RangePrefetch.MaxBytes, cfg.RangePrefetch.MaxDecodedBytes = p.Bytes, p.DecodedBytes
+	r.rangePlans = loadRangePlans(cfg)
+	if err := PrefetchRanges(t.Context(), ref); err != nil {
+		t.Fatal(err)
+	}
+	contents := decoded.(*cache.MemoryCache).Membuf
+	if len(contents) != 1 {
+		t.Fatalf("cached %d chunks", len(contents))
+	}
+	for _, b := range contents {
+		if b.String() != "worker" {
+			t.Fatalf("unexpected cached bytes %q", b)
+		}
+	}
 	blob.calledPrefetchSize = 0
 	cfg.RangePrefetch.Plans = append(cfg.RangePrefetch.Plans, path)
 	r.rangePlans = loadRangePlans(cfg)
@@ -150,7 +212,7 @@ func TestRangePrefetchBoundsAndCancellation(t *testing.T) {
 	started := make(chan struct{})
 	failure := errors.New("fetch failed")
 	spans := []readtrace.Range{{Offset: 10}, {Offset: 20}, {Offset: 30}}
-	err := p.fetch(ctx, spans, func(ctx context.Context, r readtrace.Range) error {
+	err := prefetchAll(ctx, &p, spans, func(ctx context.Context, r readtrace.Range) error {
 		switch r.Offset {
 		case 10:
 			select {

@@ -35,9 +35,10 @@ const (
 
 // RangePrefetchConfig selects optional local plans for verified, digest-pinned images.
 type RangePrefetchConfig struct {
-	Plans       []string `toml:"plans" json:"plans"`
-	MaxBytes    int64    `toml:"max_bytes" json:"max_bytes"`
-	Concurrency int      `toml:"concurrency" json:"concurrency"`
+	MaxDecodedBytes int64    `toml:"max_decoded_bytes" json:"max_decoded_bytes"`
+	Plans           []string `toml:"plans" json:"plans"`
+	MaxBytes        int64    `toml:"max_bytes" json:"max_bytes"`
+	Concurrency     int      `toml:"concurrency" json:"concurrency"`
 }
 
 // Config is configuration for stargz snapshotter filesystem.
