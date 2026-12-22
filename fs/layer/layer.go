@@ -549,6 +549,11 @@ func (l *layer) prefetch(ctx context.Context, prefetchSize int64) error {
 		prefetchSize = l.blob.Size()
 	}
 
+	// An empty prefix has no blocks to align or files to decode.
+	if prefetchSize == 0 {
+		return nil
+	}
+
 	threshold := l.resolver.config.PrefetchAsyncSize
 	if threshold > 0 && prefetchSize > threshold {
 		log.G(ctx).Infof(
