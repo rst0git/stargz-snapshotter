@@ -48,6 +48,7 @@ import (
 	"github.com/containerd/stargz-snapshotter/cache"
 	"github.com/containerd/stargz-snapshotter/fs/config"
 	commonmetrics "github.com/containerd/stargz-snapshotter/fs/metrics/common"
+	"github.com/containerd/stargz-snapshotter/fs/readtrace"
 	"github.com/containerd/stargz-snapshotter/fs/source"
 	rhttp "github.com/hashicorp/go-retryablehttp"
 	digest "github.com/opencontainers/go-digest"
@@ -94,6 +95,8 @@ func NewResolver(cfg config.BlobConfig, handlers map[string]Handler) *Resolver {
 }
 
 type Resolver struct {
+	// ReadTrace, if set before resolving any blobs, receives compressed cache misses.
+	ReadTrace  *readtrace.Recorder
 	blobConfig config.BlobConfig
 	handlers   map[string]Handler
 }
@@ -110,7 +113,7 @@ func (r *Resolver) Resolve(ctx context.Context, hosts source.RegistryHosts, refs
 		return nil, err
 	}
 	blobConfig := &r.blobConfig
-	return makeBlob(f,
+	b := makeBlob(f,
 		size,
 		blobConfig.ChunkSize,
 		blobConfig.PrefetchChunkSize,
@@ -118,7 +121,10 @@ func (r *Resolver) Resolve(ctx context.Context, hosts source.RegistryHosts, refs
 		time.Now(),
 		time.Duration(blobConfig.ValidInterval)*time.Second,
 		r,
-		time.Duration(blobConfig.FetchTimeoutSec)*time.Second), nil
+		time.Duration(blobConfig.FetchTimeoutSec)*time.Second)
+	b.digest = desc.Digest
+	b.trace = r.ReadTrace
+	return b, nil
 }
 
 func (r *Resolver) resolveFetcher(ctx context.Context, hosts source.RegistryHosts, refspec reference.Spec, desc ocispec.Descriptor) (f fetcher, size int64, err error) {

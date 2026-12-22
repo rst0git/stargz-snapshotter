@@ -24,12 +24,15 @@ package remote
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,6 +42,8 @@ import (
 	"time"
 
 	"github.com/containerd/stargz-snapshotter/cache"
+	"github.com/containerd/stargz-snapshotter/fs/readtrace"
+	digest "github.com/opencontainers/go-digest"
 )
 
 const (
@@ -861,4 +866,42 @@ func parseRangeString(t *testing.T, rangeString string) (int64, int64) {
 		t.Fatalf("failed to parse ending offset: %v", err)
 	}
 	return begin, end
+}
+
+func TestTraceCompressedMisses(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "reads")
+	recorder, err := readtrace.New(path, digest.FromString("run"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte(sampleData1)
+	b := makeTestBlob(t, int64(len(data)), 3, 0, multiRoundTripper(t, data))
+	defer b.Close()
+	b.digest = digest.FromBytes(data)
+	b.trace = recorder
+	// Both reads span two chunks. The second read hits the cache.
+	for range 2 {
+		if _, err := b.ReadAt(make([]byte, 2), 2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := recorder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := bytes.Split(bytes.TrimSpace(raw), []byte("\n"))
+	if len(rows) != 3 {
+		t.Fatalf("expected one fetch: %s", raw)
+	}
+	var event readtrace.Event
+	if err := json.Unmarshal(rows[1], &event); err != nil {
+		t.Fatal(err)
+	}
+	if event.Kind != "fetch" || event.Layer != b.digest || event.Misses != 2 || event.Size != 6 ||
+		len(event.Ranges) != 1 || event.Ranges[0] != (readtrace.Range{Offset: 0, Size: 6}) {
+		t.Fatalf("unexpected fetch: %+v", event)
+	}
 }

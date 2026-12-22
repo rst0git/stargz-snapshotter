@@ -43,6 +43,7 @@ import (
 	"github.com/containerd/stargz-snapshotter/estargz"
 	commonmetrics "github.com/containerd/stargz-snapshotter/fs/metrics/common"
 	"github.com/containerd/stargz-snapshotter/fs/reader"
+	"github.com/containerd/stargz-snapshotter/fs/readtrace"
 	"github.com/containerd/stargz-snapshotter/fs/remote"
 	"github.com/containerd/stargz-snapshotter/metadata"
 	fusefs "github.com/hanwen/go-fuse/v2/fs"
@@ -79,7 +80,7 @@ var opaqueXattrs = map[OverlayOpaqueType][]string{
 	OverlayOpaqueUser:    {"user.overlay.opaque"},
 }
 
-func newNode(layerDgst digest.Digest, r reader.Reader, blob remote.Blob, baseInode uint32, opaque OverlayOpaqueType, pth passThroughConfig, logFileAccess bool) (fusefs.InodeEmbedder, error) {
+func newNode(layerDgst digest.Digest, r reader.Reader, blob remote.Blob, baseInode uint32, opaque OverlayOpaqueType, pth passThroughConfig, logFileAccess bool, trace *readtrace.Recorder) (fusefs.InodeEmbedder, error) {
 	rootID := r.Metadata().RootID()
 	rootAttr, err := r.Metadata().GetAttr(rootID)
 	if err != nil {
@@ -97,6 +98,7 @@ func newNode(layerDgst digest.Digest, r reader.Reader, blob remote.Blob, baseIno
 		opaqueXattrs:  opq,
 		passThrough:   pth,
 		logFileAccess: logFileAccess,
+		trace:         trace,
 	}
 	ffs.s = ffs.newState(layerDgst, blob)
 	return &node{
@@ -116,6 +118,7 @@ type fs struct {
 	opaqueXattrs  []string
 	passThrough   passThroughConfig
 	logFileAccess bool
+	trace         *readtrace.Recorder
 }
 
 func (fs *fs) inodeOfState() uint64 {
@@ -386,6 +389,11 @@ func (n *node) Open(ctx context.Context, flags uint32) (fh fusefs.FileHandle, fu
 		fd: -1,
 	}
 
+	if n.fs.trace != nil {
+		// Retain the path at open, even if the kernel later forgets the inode.
+		f.tracePath = n.Path(nil)
+	}
+
 	if n.fs.passThrough.enable {
 		if getter, ok := ra.(reader.PassthroughFdGetter); ok {
 			fd, cr, err := getter.GetPassthroughFd(n.fs.passThrough.mergeBufferSize, n.fs.passThrough.mergeWorkerCount)
@@ -475,10 +483,11 @@ func (n *node) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
 
 // file is a file abstraction which implements file handle in go-fuse.
 type file struct {
-	n  *node
-	ra io.ReaderAt
-	fd int
-	cr cache.Reader
+	tracePath string
+	n         *node
+	ra        io.ReaderAt
+	fd        int
+	cr        cache.Reader
 }
 
 var _ = (fusefs.FileReader)((*file)(nil))
@@ -486,7 +495,19 @@ var _ = (fusefs.FileReader)((*file)(nil))
 func (f *file) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
 	defer commonmetrics.MeasureLatencyInMicroseconds(commonmetrics.ReadOnDemand, f.n.fs.layerDigest, time.Now()) // measure time for on-demand file reads (in microseconds)
 	defer commonmetrics.IncOperationCount(commonmetrics.OnDemandReadAccessCount, f.n.fs.layerDigest)             // increment the counter for on-demand file accesses
+	trace := f.n.fs.trace
+	var start time.Time
+	if trace != nil {
+		start = trace.Begin()
+	}
 	n, err := f.ra.ReadAt(dest, off)
+	if trace != nil {
+		traceErr := err
+		if err == io.EOF {
+			traceErr = nil
+		}
+		trace.End(start, readtrace.Event{Kind: "read", Layer: f.n.fs.layerDigest, Path: f.tracePath, Offset: off, Size: int64(n)}, traceErr)
+	}
 	if err != nil && err != io.EOF {
 		f.n.fs.s.report(fmt.Errorf("file.Read: %v", err))
 		return nil, syscall.EIO

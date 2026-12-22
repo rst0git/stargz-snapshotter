@@ -45,6 +45,7 @@ import (
 	"github.com/containerd/stargz-snapshotter/cache"
 	"github.com/containerd/stargz-snapshotter/estargz"
 	"github.com/containerd/stargz-snapshotter/fs/reader"
+	"github.com/containerd/stargz-snapshotter/fs/readtrace"
 	"github.com/containerd/stargz-snapshotter/fs/remote"
 	"github.com/containerd/stargz-snapshotter/fs/source"
 	"github.com/containerd/stargz-snapshotter/metadata"
@@ -71,6 +72,7 @@ var srcCompressions = map[string]tutil.CompressionFactory{
 }
 
 type layerConfig struct {
+	trace             *readtrace.Recorder
 	name              string
 	passThroughConfig passThroughConfig
 }
@@ -545,6 +547,8 @@ func makeNodeReader(t TestingT, contents []byte, chunkSize int, factory metadata
 		r.Close()
 		t.Fatalf("failed to lookup test node; errno: %v", errno)
 	}
+	// Direct calls to Lookup bypass the FUSE bridge that attaches the inode.
+	rootNode.AddChild(testName, inode, false)
 	f, _, errno := inode.Operations().(fusefs.NodeOpener).Open(context.Background(), 0)
 	if errno != 0 {
 		r.Close()
@@ -822,7 +826,7 @@ func getRootNode(t TestingT, r metadata.Reader, opaque OverlayOpaqueType, tocDgs
 	if err != nil {
 		t.Fatalf("failed to verify reader: %v", err)
 	}
-	rootNode, err := newNode(testStateLayerDigest, rr, &testBlobState{10, 5}, 100, opaque, lc.passThroughConfig, false)
+	rootNode, err := newNode(testStateLayerDigest, rr, &testBlobState{10, 5}, 100, opaque, lc.passThroughConfig, false, lc.trace)
 	if err != nil {
 		t.Fatalf("failed to get root node: %v", err)
 	}

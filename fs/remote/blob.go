@@ -34,7 +34,9 @@ import (
 
 	"github.com/containerd/containerd/v2/pkg/reference"
 	"github.com/containerd/stargz-snapshotter/cache"
+	"github.com/containerd/stargz-snapshotter/fs/readtrace"
 	"github.com/containerd/stargz-snapshotter/fs/source"
+	digest "github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
@@ -53,6 +55,8 @@ type Blob interface {
 }
 
 type blob struct {
+	digest    digest.Digest
+	trace     *readtrace.Recorder
 	fetcher   fetcher
 	fetcherMu sync.Mutex
 
@@ -315,7 +319,7 @@ func (b *blob) readFromCache(chunk region, dest []byte, offset int64, fr fetcher
 
 // fetchRegions fetches all specified chunks from remote blob and puts it in the local cache.
 // It must be called from within fetchRange and need to ensure that it is inside the singleflight `Do` operation.
-func (b *blob) fetchRegions(allData map[region]io.Writer, fetched map[region]bool, opts *options) error {
+func (b *blob) fetchRegions(allData map[region]io.Writer, fetched map[region]bool, opts *options) (retErr error) {
 	if len(allData) == 0 {
 		return nil
 	}
@@ -333,6 +337,18 @@ func (b *blob) fetchRegions(allData map[region]io.Writer, fetched map[region]boo
 	defer cancel()
 	if opts.ctx != nil {
 		fetchCtx = opts.ctx
+	}
+	// Count the response once inside singleflight. A registry may coalesce
+	// misses, or return the entire blob instead of the ranges requested.
+	trace := b.trace
+	var event readtrace.Event
+	if trace != nil {
+		start := trace.Begin()
+		event = readtrace.Event{Kind: "fetch", Layer: b.digest, Misses: len(req)}
+		for _, reg := range req {
+			event.Size += reg.size()
+		}
+		defer func() { trace.End(start, event, retErr) }()
 	}
 	mr, err := fr.fetch(fetchCtx, req, true)
 	if err != nil {
@@ -361,6 +377,9 @@ func (b *blob) fetchRegions(allData map[region]io.Writer, fetched map[region]boo
 			return nil
 		}); err != nil {
 			return fmt.Errorf("failed to get chunks: %w", err)
+		}
+		if trace != nil {
+			event.Ranges = append(event.Ranges, readtrace.Range{Offset: reg.b, Size: reg.size()})
 		}
 	}
 
