@@ -168,6 +168,9 @@ type DirectoryCacheConfig struct {
 
 // FuseConfig is configuration for FUSE fs.
 type FuseConfig struct {
+	// DisableSplice skips pipe setup for replies already in memory.
+	DisableSplice bool `toml:"disable_splice" json:"disable_splice"`
+
 	// AttrTimeout defines overall timeout attribute for a file system in seconds.
 	AttrTimeout int64 `toml:"attr_timeout" json:"attr_timeout"`
 

@@ -146,6 +146,15 @@ the final path component. Temporary writes still use exclusive creation
 and rename. This option applies to the entire daemon. Leave it off
 unless measurements on the target filesystem justify enabling it.
 
+### Buffered FUSE replies
+
+With `disable_splice = true` in `[fuse]`, go-fuse skips pipe setup when
+sending replies. The current file handlers return bytes in memory, so
+there is no source file descriptor for go-fuse to splice. This option
+applies to every mount on the instance. Compare CPU time and system
+calls on a separate instance before enabling it. The default keeps
+go-fuse's usual behavior.
+
 ## Requirements
 
 - containerd: Release binaries are available on https://github.com/containerd/containerd/releases.
