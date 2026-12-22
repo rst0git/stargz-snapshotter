@@ -24,6 +24,93 @@ This can avoid downloading chunks on every file read and mitigate the runtime pe
 
 :information_source: Please see also [Creating smaller eStargz images](/docs/smaller-estargz.md) if you're interested in creating a smaller size of eStargz images.
 
+## Measure reads before choosing files to prefetch
+
+An open file may contribute only one page to startup. To see the bytes the
+filesystem serves, use a dedicated `containerd-stargz-grpc` instance with
+its own empty root and socket. Keep other images, traffic and warm-ups off
+this instance. The trace covers the entire instance and includes image
+paths, so place it in a private directory. Tracing is off by default.
+
+Set `noprefetch = true` and `no_background_fetch = true` at the top level
+of the profiling configuration. Leave verification enabled and both
+`[fuse].passthrough` and `[fuse_manager].enable` off. Start the instance with
+`-read-trace` pointing to a new absolute path and `-read-trace-id` set to the
+digest of the input identifying this run. The daemon creates a file with
+mode 0600 and limits it to 256 MiB.
+
+Run the workload on a verified lazy mount, stop it at the intended boundary
+and unmount it before stopping the instance with SIGTERM. Keep the trace
+only on a successful exit. Version 1 uses one JSON object per line.
+
+* `start` gives the run ID and wall clock origin in `unixNs`. Events follow
+  in completion order. Each has a layer digest, a monotonic `startNs`
+  relative to this origin and a `durationNs`.
+* `read` gives the path within the layer, file offset and number of bytes
+  returned in `size`. FUSE sees page faults from memory mappings when they
+  require I/O, as well as kernel readahead. It cannot see page cache hits
+  or distinguish a fault from a regular read.
+* `fetch` gives the cache block size in `chunkSize`, the compressed chunk
+  count in `misses`, their total size in `size`, and the actual response
+  parts in `ranges` with byte offsets and sizes. Concurrent readers sharing a fetch produce one event. A registry
+  can return more bytes than requested. Fetches include layer metadata
+  and exclude HTTP overhead, retries and probes. Their duration includes
+  copying into the cache. Durations can overlap.
+* `end` gives the number of read and fetch events and the elapsed time.
+  Discard a trace with a missing or inconsistent ending. Failed reads,
+  write errors, a size overrun or operations in flight at shutdown
+  invalidate the trace without changing the result of a filesystem read.
+
+Use the trace for file selection. Compare startup times with tracing off.
+
+## Prefetch selected compressed ranges
+
+A local range plan can populate the compressed cache during the verified
+mount of a digest-pinned image. This is opt-in. It uses the existing
+registry client, credentials, mirrors and HTTP Range requests. Normal
+file reads still decompress and verify content. The image stays unchanged.
+
+For an isolated comparison, keep verification on and leave tracing,
+passthrough and whole-layer background fetching off. Use the same
+`[blob].chunk_size` as during profiling. Set `noprefetch = false` for
+replay. Add a `[range_prefetch]` table to the daemon configuration.
+
+| Field | Meaning |
+| --- | --- |
+| `plans` | List of absolute paths to trusted local JSON files, at most one per platform manifest |
+| `max_bytes` | Required positive limit on the sum of compressed ranges in each plan, excluding the ordinary landmark prefix and metadata |
+| `concurrency` | Maximum simultaneous planned requests shared by mounts on this filesystem. The default is 6 and the allowed range is 1 to 16 |
+
+The daemon reads the files once at startup. Use the exact platform
+manifest in the image reference passed to the snapshotter. A tag alone
+or an index digest will miss the plan. A plan applies to every use of
+that manifest on this instance. The workload fingerprints document
+training and do not select individual containers.
+
+Version 1 plans are JSON objects of at most 4 MiB. They contain
+`version`, the manifest digest in `source`, SHA-256 fingerprints of
+`workload`, `tool` and `launch`, paired arrays of distinct `profiles` and
+`traces` digests from at least two runs, and optionally the corresponding
+startup cutoff times in `untilUnixNs`. The remaining fields are the cache
+block size `chunkSize`, total planned `bytes` and a `layers` array. Each
+layer specifies its compressed `digest`, `size`, TOC digest `toc` and
+an ordered array of non-overlapping `ranges` with byte `offset` and
+`size`. Align both ends to cache blocks except at the end of a blob.
+Exclude blocks already covered by the landmark prefix.
+
+After a layer completes, the daemon logs `completed range prefetch` at
+info level. Check `plan` (the SHA-256 digest of the exact file including
+whitespace), `manifest`, `layer`, `ranges` and `plannedBytes` for each
+planned layer. The byte count includes cache hits. Measure network traffic
+separately.
+
+Cached blocks are skipped. The plan shares the existing
+`prefetch_timeout_sec` setting, with a separate deadline per layer.
+An invalid plan, a mismatched layer or a failed range request leaves
+ordinary lazy reads available. The daemon never skips a required TOC
+check. Remove the table and restart the isolated instance to return to
+ordinary prefetching.
+
 ## Requirements
 
 - containerd: Release binaries are available on https://github.com/containerd/containerd/releases.

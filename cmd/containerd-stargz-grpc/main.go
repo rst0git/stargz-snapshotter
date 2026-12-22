@@ -38,6 +38,8 @@ import (
 	"github.com/containerd/containerd/v2/pkg/sys"
 	"github.com/containerd/log"
 	"github.com/containerd/stargz-snapshotter/cmd/containerd-stargz-grpc/fsopts"
+	"github.com/containerd/stargz-snapshotter/fs"
+	"github.com/containerd/stargz-snapshotter/fs/readtrace"
 	"github.com/containerd/stargz-snapshotter/fusemanager"
 	"github.com/containerd/stargz-snapshotter/service"
 	"github.com/containerd/stargz-snapshotter/service/keychain/keychainconfig"
@@ -48,6 +50,7 @@ import (
 	"github.com/containerd/stargz-snapshotter/version"
 	sddaemon "github.com/coreos/go-systemd/v22/daemon"
 	metrics "github.com/docker/go-metrics"
+	digest "github.com/opencontainers/go-digest"
 	"github.com/pelletier/go-toml"
 	bolt "go.etcd.io/bbolt"
 	"golang.org/x/sys/unix"
@@ -72,6 +75,8 @@ var (
 	configPath   = flag.String("config", defaultConfigPath, "path to the configuration file")
 	logLevel     = flag.String("log-level", defaultLogLevel.String(), "set the logging level [trace, debug, info, warn, error, fatal, panic]")
 	rootDir      = flag.String("root", defaultRootDir, "path to the root directory for this snapshotter")
+	tracePath    = flag.String("read-trace", "", "create a private JSONL trace of reads and cache misses on an isolated snapshotter")
+	traceID      = flag.String("read-trace-id", "", "digest identifying the run for -read-trace")
 	printVersion = flag.Bool("version", false, "print the version")
 )
 
@@ -155,6 +160,19 @@ func main() {
 		log.G(ctx).WithError(err).Fatalf("snapshotter is not supported")
 	}
 
+	fuseManagerConfig := config.FuseManagerConfig
+	var recorder *readtrace.Recorder
+	if *tracePath != "" || *traceID != "" {
+		if !filepath.IsAbs(*tracePath) || fuseManagerConfig.Enable || config.PassThrough ||
+			!config.NoBackgroundFetch || !config.NoPrefetch || config.DisableVerification || config.AllowNoVerification {
+			log.G(ctx).Fatal("read tracing requires an absolute output path, verified layers, noprefetch and no_background_fetch, without passthrough or fuse manager")
+		}
+		recorder, err = readtrace.New(*tracePath, digest.Digest(*traceID))
+		if err != nil {
+			log.G(ctx).WithError(err).Fatal("failed to open read trace")
+		}
+	}
+
 	// Create a gRPC server
 	rpc := grpc.NewServer()
 
@@ -167,7 +185,6 @@ func main() {
 
 	var rs snapshots.Snapshotter
 	var rsMu sync.Mutex
-	fuseManagerConfig := config.FuseManagerConfig
 	if fuseManagerConfig.Enable {
 		fmPath := fuseManagerConfig.Path
 		if fmPath == "" {
@@ -329,6 +346,9 @@ func main() {
 			log.G(ctx).WithError(err).Fatalf("failed to configure fs config")
 		}
 
+		if recorder != nil {
+			fsOpts = append(fsOpts, fs.WithReadTrace(recorder))
+		}
 		rs, err = service.NewStargzSnapshotterService(ctx, *rootDir, &config.Config,
 			service.WithCredsFuncs(credsFuncs...), service.WithFilesystemOptions(fsOpts...))
 		if err != nil {
@@ -357,7 +377,14 @@ func main() {
 	// unmounted with cleaning up associated temporary resources.
 	if cleanup || !fuseManagerConfig.Enable {
 		log.G(ctx).Debug("Closing the snapshotter")
-		rs.Close()
+		if err := rs.Close(); err != nil && recorder != nil {
+			log.G(ctx).WithError(err).Fatal("snapshotter failed to close during read trace")
+		}
+	}
+	if recorder != nil {
+		if err := recorder.Close(); err != nil {
+			log.G(ctx).WithError(err).Fatal("incomplete read trace")
+		}
 	}
 	log.G(ctx).Info("Exiting")
 }

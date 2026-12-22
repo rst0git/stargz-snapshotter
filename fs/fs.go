@@ -51,6 +51,7 @@ import (
 	"github.com/containerd/stargz-snapshotter/fs/layer"
 	commonmetrics "github.com/containerd/stargz-snapshotter/fs/metrics/common"
 	layermetrics "github.com/containerd/stargz-snapshotter/fs/metrics/layer"
+	"github.com/containerd/stargz-snapshotter/fs/readtrace"
 	"github.com/containerd/stargz-snapshotter/fs/remote"
 	"github.com/containerd/stargz-snapshotter/fs/source"
 	"github.com/containerd/stargz-snapshotter/metadata"
@@ -80,12 +81,19 @@ var (
 type Option func(*options)
 
 type options struct {
+	readTrace               *readtrace.Recorder
 	getSources              source.GetSources
 	resolveHandlers         map[string]remote.Handler
 	metadataStore           metadata.Store
 	metricsLogLevel         *log.Level
 	overlayOpaqueType       layer.OverlayOpaqueType
 	additionalDecompressors func(context.Context, source.RegistryHosts, reference.Spec, ocispec.Descriptor) []metadata.Decompressor
+}
+
+// WithReadTrace traces on-demand reads for a single isolated filesystem.
+// The caller owns the recorder and closes it after unmounting all layers.
+func WithReadTrace(recorder *readtrace.Recorder) Option {
+	return func(opts *options) { opts.readTrace = recorder }
 }
 
 func WithGetSources(s source.GetSources) Option {
@@ -163,6 +171,8 @@ func NewFilesystem(root string, cfg config.Config, opts ...Option) (_ snapshot.F
 	if err != nil {
 		return nil, fmt.Errorf("failed to setup resolver: %w", err)
 	}
+
+	r.SetReadTrace(fsOpts.readTrace)
 
 	nsLock.Lock()
 	defer nsLock.Unlock()
@@ -312,6 +322,9 @@ func (fs *filesystem) Mount(ctx context.Context, mountpoint string, labels map[s
 			return fmt.Errorf("invalid stargz layer: %w", err)
 		}
 		log.G(ctx).Debugf("verified")
+		if err := layer.PrefetchRanges(ctx, l); err != nil {
+			log.G(ctx).WithError(err).Warn("range prefetch incomplete, continuing with lazy reads")
+		}
 	} else if _, ok := labels[config.TargetSkipVerifyLabel]; ok && fs.allowNoVerification {
 		// If unverified layer is allowed, use it with warning.
 		// This mode is for legacy stargz archives which don't contain digests

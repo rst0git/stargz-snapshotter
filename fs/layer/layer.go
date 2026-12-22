@@ -40,6 +40,7 @@ import (
 	"github.com/containerd/stargz-snapshotter/fs/config"
 	commonmetrics "github.com/containerd/stargz-snapshotter/fs/metrics/common"
 	"github.com/containerd/stargz-snapshotter/fs/reader"
+	"github.com/containerd/stargz-snapshotter/fs/readtrace"
 	"github.com/containerd/stargz-snapshotter/fs/remote"
 	"github.com/containerd/stargz-snapshotter/fs/source"
 	"github.com/containerd/stargz-snapshotter/metadata"
@@ -131,6 +132,7 @@ type Resolver struct {
 	rootDir                 string
 	resolver                *remote.Resolver
 	prefetchTimeout         time.Duration
+	rangePlans              *rangePlans
 	layerCache              *cacheutil.TTLCache
 	layerCacheMu            sync.Mutex
 	blobCache               *cacheutil.TTLCache
@@ -141,6 +143,11 @@ type Resolver struct {
 	metadataStore           metadata.Store
 	overlayOpaqueType       OverlayOpaqueType
 	additionalDecompressors func(context.Context, source.RegistryHosts, reference.Spec, ocispec.Descriptor) []metadata.Decompressor
+}
+
+// SetReadTrace configures tracing before the first call to Resolve.
+func (r *Resolver) SetReadTrace(recorder *readtrace.Recorder) {
+	r.resolver.ReadTrace = recorder
 }
 
 // NewResolver returns a new layer resolver.
@@ -187,6 +194,7 @@ func NewResolver(root string, backgroundTaskManager *task.BackgroundTaskManager,
 		layerCache:              layerCache,
 		blobCache:               blobCache,
 		prefetchTimeout:         prefetchTimeout,
+		rangePlans:              loadRangePlans(cfg),
 		backgroundTaskManager:   backgroundTaskManager,
 		config:                  cfg,
 		resolveLock:             new(namedmutex.NamedMutex),
@@ -337,6 +345,8 @@ func (r *Resolver) Resolve(ctx context.Context, hosts source.RegistryHosts, refs
 		mergeBufferSize:  r.config.MergeBufferSize,
 		mergeWorkerCount: r.config.MergeWorkerCount,
 	}, r.config.LogFileAccess)
+	l.readTrace = r.resolver.ReadTrace
+	l.manifest = refspec.Digest()
 	r.layerCacheMu.Lock()
 	cachedL, done2, added := r.layerCache.Add(name, l)
 	r.layerCacheMu.Unlock()
@@ -420,7 +430,11 @@ type layer struct {
 	prefetchSize   int64
 	prefetchSizeMu sync.Mutex
 
-	r reader.Reader
+	verifyMu sync.Mutex
+	r        reader.Reader
+	verified bool
+	manifest digest.Digest
+	rangesMu sync.Mutex
 
 	closed   bool
 	closedMu sync.Mutex
@@ -429,9 +443,12 @@ type layer struct {
 	backgroundFetchOnce sync.Once
 	passThrough         passThroughConfig
 	logFileAccess       bool
+	readTrace           *readtrace.Recorder
 }
 
 func (l *layer) Info() Info {
+	l.verifyMu.Lock()
+	defer l.verifyMu.Unlock()
 	var readTime time.Time
 	if l.r != nil {
 		readTime = l.r.LastOnDemandReadTime()
@@ -471,14 +488,19 @@ func (l *layer) Verify(tocDigest digest.Digest) (err error) {
 	if l.isClosed() {
 		return fmt.Errorf("layer is already closed")
 	}
+	l.verifyMu.Lock()
+	defer l.verifyMu.Unlock()
 	if l.r != nil {
 		return nil
 	}
 	l.r, err = l.verifiableReader.VerifyTOC(tocDigest)
+	l.verified = err == nil
 	return
 }
 
 func (l *layer) SkipVerify() {
+	l.verifyMu.Lock()
+	defer l.verifyMu.Unlock()
 	if l.r != nil {
 		return
 	}
@@ -622,10 +644,12 @@ func (l *layer) RootNode(baseInode uint32) (fusefs.InodeEmbedder, error) {
 	if l.isClosed() {
 		return nil, fmt.Errorf("layer is already closed")
 	}
+	l.verifyMu.Lock()
+	defer l.verifyMu.Unlock()
 	if l.r == nil {
 		return nil, fmt.Errorf("layer hasn't been verified yet")
 	}
-	return newNode(l.desc.Digest, l.r, l.blob, baseInode, l.resolver.overlayOpaqueType, l.passThrough, l.logFileAccess)
+	return newNode(l.desc.Digest, l.r, l.blob, baseInode, l.resolver.overlayOpaqueType, l.passThrough, l.logFileAccess, l.readTrace)
 }
 
 func (l *layer) ReadAt(p []byte, offset int64, opts ...remote.Option) (int, error) {

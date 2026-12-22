@@ -23,10 +23,16 @@
 package layer
 
 import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/containerd/stargz-snapshotter/fs/readtrace"
 	memorymetadata "github.com/containerd/stargz-snapshotter/metadata/memory"
+	digest "github.com/opencontainers/go-digest"
 )
 
 func TestLayer(t *testing.T) {
@@ -72,5 +78,37 @@ func TestWaiter(t *testing.T) {
 
 	if doneTime.Sub(startTime) < waitTime {
 		t.Errorf("wait time is too short: %v; want %v", doneTime.Sub(startTime), waitTime)
+	}
+}
+
+func TestTraceShortRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "trace")
+	recorder, err := readtrace.New(path, digest.FromString("run"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, closeFile := makeNodeReader(t, []byte("abcde"), 3, memorymetadata.NewReader, srcCompressions["gzip-bestspeed"](), layerConfig{trace: recorder})
+	defer closeFile()
+	rr, errno := f.Read(t.Context(), make([]byte, 16), 3)
+	if errno != 0 || rr.Size() != 2 {
+		t.Fatalf("unexpected read result: %v, %v", rr, errno)
+	}
+	if err := recorder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := bytes.Split(bytes.TrimSpace(raw), []byte("\n"))
+	if len(rows) != 3 {
+		t.Fatalf("expected one read: %s", raw)
+	}
+	var event readtrace.Event
+	if err := json.Unmarshal(rows[1], &event); err != nil {
+		t.Fatal(err)
+	}
+	if event.Kind != "read" || event.Layer != testStateLayerDigest || event.Path != "test" || event.Offset != 3 || event.Size != 2 {
+		t.Fatalf("unexpected read: %+v", event)
 	}
 }

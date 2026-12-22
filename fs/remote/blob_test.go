@@ -24,12 +24,17 @@ package remote
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"os"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,6 +44,8 @@ import (
 	"time"
 
 	"github.com/containerd/stargz-snapshotter/cache"
+	"github.com/containerd/stargz-snapshotter/fs/readtrace"
+	digest "github.com/opencontainers/go-digest"
 )
 
 const (
@@ -861,4 +868,112 @@ func parseRangeString(t *testing.T, rangeString string) (int64, int64) {
 		t.Fatalf("failed to parse ending offset: %v", err)
 	}
 	return begin, end
+}
+
+func TestTraceCompressedMisses(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "reads")
+	recorder, err := readtrace.New(path, digest.FromString("run"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte(sampleData1)
+	b := makeTestBlob(t, int64(len(data)), 3, 0, multiRoundTripper(t, data))
+	defer b.Close()
+	b.digest = digest.FromBytes(data)
+	b.trace = recorder
+	// Both reads span two chunks. The second read hits the cache.
+	for range 2 {
+		if _, err := b.ReadAt(make([]byte, 2), 2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := recorder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := bytes.Split(bytes.TrimSpace(raw), []byte("\n"))
+	if len(rows) != 3 {
+		t.Fatalf("expected one fetch: %s", raw)
+	}
+	var event readtrace.Event
+	if err := json.Unmarshal(rows[1], &event); err != nil {
+		t.Fatal(err)
+	}
+	if event.Kind != "fetch" || event.Layer != b.digest || event.Misses != 2 || event.Size != 6 || event.ChunkSize != 3 ||
+		len(event.Ranges) != 1 || event.Ranges[0] != (readtrace.Range{Offset: 0, Size: 6}) {
+		t.Fatalf("unexpected fetch: %+v", event)
+	}
+}
+
+func TestRangePrefetchSkipsCachedChunks(t *testing.T) {
+	data := []byte(sampleData1)
+	var requests []string
+	server := multiRoundTripper(t, data, allowMultiRange(false))
+	b := makeTestBlob(t, int64(len(data)), 3, 6, func(r *http.Request) *http.Response {
+		requests = append(requests, r.Header.Get("Range"))
+		return server(r)
+	})
+	defer b.Close()
+	if err := b.Cache(3, 3); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := b.Cache(0, b.size, WithRangePrefetch(t.Context())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkRead(t, data, b, 0, b.size)
+	if !slices.Equal(requests, []string{"bytes=3-5", "bytes=0-2", "bytes=6-9"}) {
+		t.Fatalf("unexpected ranges: %v", requests)
+	}
+}
+
+func TestRangePrefetchRejectsFullResponse(t *testing.T) {
+	data := []byte(sampleData1)
+	server := multiRoundTripper(t, data)
+	body := bytes.NewReader(data)
+	b := makeTestBlob(t, int64(len(data)), 3, 0, func(r *http.Request) *http.Response {
+		if r.Header.Get("Range") == "bytes=0-2" {
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Length": {strconv.Itoa(len(data))}}, Body: io.NopCloser(body)}
+		}
+		return server(r)
+	})
+	defer b.Close()
+	if err := b.Cache(0, 3, WithRangePrefetch(t.Context())); err == nil || body.Len() != len(data) || b.FetchedSize() != 0 {
+		t.Fatalf("unexpected full download: %v, %d remaining", err, body.Len())
+	}
+	// The same response remains usable by the normal lazy read path.
+	checkRead(t, data[:3], b, 0, 3)
+}
+
+func TestRangePrefetchCancellationIsLocal(t *testing.T) {
+	data := []byte(sampleData1)
+	server := multiRoundTripper(t, data)
+	started := make(chan struct{})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	b := makeTestBlob(t, int64(len(data)), 3, 0, func(r *http.Request) *http.Response {
+		if r.Context() == ctx {
+			close(started)
+			<-ctx.Done()
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}
+		}
+		return server(r)
+	})
+	defer b.Close()
+	done := make(chan error, 1)
+	go func() { done <- b.Cache(0, 3, WithRangePrefetch(ctx)) }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("prefetch never started")
+	}
+	checkRead(t, data[:3], b, 0, 3)
+	cancel()
+	if err := <-done; err == nil {
+		t.Fatal("prefetch did not report failure")
+	}
 }

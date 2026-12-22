@@ -33,6 +33,13 @@ const (
 	TargetPrefetchSizeLabel = "containerd.io/snapshot/remote/stargz.prefetch"
 )
 
+// RangePrefetchConfig selects optional local plans for verified, digest-pinned images.
+type RangePrefetchConfig struct {
+	Plans       []string `toml:"plans" json:"plans"`
+	MaxBytes    int64    `toml:"max_bytes" json:"max_bytes"`
+	Concurrency int      `toml:"concurrency" json:"concurrency"`
+}
+
 // Config is configuration for stargz snapshotter filesystem.
 type Config struct {
 	// Type of cache for compressed contents fetched from the registry. "memory" stores them on memory.
@@ -58,6 +65,9 @@ type Config struct {
 	// prefetch completion. If prefetch size exceeds this threshold, prefetch continues in background.
 	// Default is 0 (disabled).
 	PrefetchAsyncSize int64 `toml:"prefetch_async_size" json:"prefetch_async_size"`
+
+	// RangePrefetch fills the compressed cache before mounting a matching layer.
+	RangePrefetch RangePrefetchConfig `toml:"range_prefetch" json:"range_prefetch"`
 
 	// NoPrefetch disables prefetching. Default is false.
 	NoPrefetch bool `toml:"noprefetch" json:"noprefetch"`

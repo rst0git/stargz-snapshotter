@@ -48,6 +48,7 @@ import (
 	"github.com/containerd/stargz-snapshotter/cache"
 	"github.com/containerd/stargz-snapshotter/fs/config"
 	commonmetrics "github.com/containerd/stargz-snapshotter/fs/metrics/common"
+	"github.com/containerd/stargz-snapshotter/fs/readtrace"
 	"github.com/containerd/stargz-snapshotter/fs/source"
 	rhttp "github.com/hashicorp/go-retryablehttp"
 	digest "github.com/opencontainers/go-digest"
@@ -55,7 +56,8 @@ import (
 )
 
 const (
-	defaultChunkSize        = 50000
+	// DefaultChunkSize is the cache block size when blob.chunk_size is unset.
+	DefaultChunkSize        = 50000
 	defaultValidIntervalSec = 60
 	defaultFetchTimeoutSec  = 300
 
@@ -66,7 +68,7 @@ const (
 
 func NewResolver(cfg config.BlobConfig, handlers map[string]Handler) *Resolver {
 	if cfg.ChunkSize == 0 { // zero means "use default chunk size"
-		cfg.ChunkSize = defaultChunkSize
+		cfg.ChunkSize = DefaultChunkSize
 	}
 	if cfg.ValidInterval == 0 { // zero means "use default interval"
 		cfg.ValidInterval = defaultValidIntervalSec
@@ -94,6 +96,8 @@ func NewResolver(cfg config.BlobConfig, handlers map[string]Handler) *Resolver {
 }
 
 type Resolver struct {
+	// ReadTrace, if set before resolving any blobs, receives compressed cache misses.
+	ReadTrace  *readtrace.Recorder
 	blobConfig config.BlobConfig
 	handlers   map[string]Handler
 }
@@ -110,7 +114,7 @@ func (r *Resolver) Resolve(ctx context.Context, hosts source.RegistryHosts, refs
 		return nil, err
 	}
 	blobConfig := &r.blobConfig
-	return makeBlob(f,
+	b := makeBlob(f,
 		size,
 		blobConfig.ChunkSize,
 		blobConfig.PrefetchChunkSize,
@@ -118,7 +122,10 @@ func (r *Resolver) Resolve(ctx context.Context, hosts source.RegistryHosts, refs
 		time.Now(),
 		time.Duration(blobConfig.ValidInterval)*time.Second,
 		r,
-		time.Duration(blobConfig.FetchTimeoutSec)*time.Second), nil
+		time.Duration(blobConfig.FetchTimeoutSec)*time.Second)
+	b.digest = desc.Digest
+	b.trace = r.ReadTrace
+	return b, nil
 }
 
 func (r *Resolver) resolveFetcher(ctx context.Context, hosts source.RegistryHosts, refspec reference.Spec, desc ocispec.Descriptor) (f fetcher, size int64, err error) {
@@ -481,14 +488,14 @@ func (f *httpFetcher) fetch(ctx context.Context, rs []region, retry bool) (multi
 
 	// Request to the registry
 	f.urlMu.Lock()
-	url := f.url
+	url, header := f.url, f.header
 	f.urlMu.Unlock()
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header = http.Header{}
-	maps.Copy(req.Header, f.header)
+	maps.Copy(req.Header, header)
 	var ranges string
 	for _, reg := range requests {
 		ranges += fmt.Sprintf("%d-%d,", reg.b, reg.e)
@@ -504,16 +511,19 @@ func (f *httpFetcher) fetch(ctx context.Context, rs []region, retry bool) (multi
 	if err != nil {
 		return nil, err
 	}
-	if res.StatusCode == http.StatusOK {
+	switch res.StatusCode {
+	case http.StatusOK:
 		// We are getting the whole blob in one part (= status 200)
 		size, err := strconv.ParseInt(res.Header.Get("Content-Length"), 10, 64)
 		if err != nil {
+			res.Body.Close()
 			return nil, fmt.Errorf("failed to parse Content-Length: %w", err)
 		}
 		return newSinglePartReader(region{0, size - 1}, res.Body), nil
-	} else if res.StatusCode == http.StatusPartialContent {
+	case http.StatusPartialContent:
 		mediaType, params, err := mime.ParseMediaType(res.Header.Get("Content-Type"))
 		if err != nil {
+			res.Body.Close()
 			return nil, fmt.Errorf("invalid media type %q: %w", mediaType, err)
 		}
 		if strings.HasPrefix(mediaType, "multipart/") {
@@ -524,10 +534,13 @@ func (f *httpFetcher) fetch(ctx context.Context, rs []region, retry bool) (multi
 		// We are getting single range
 		reg, _, err := parseRange(res.Header.Get("Content-Range"))
 		if err != nil {
+			res.Body.Close()
 			return nil, fmt.Errorf("failed to parse Content-Range: %w", err)
 		}
 		return newSinglePartReader(reg, res.Body), nil
-	} else if retry && res.StatusCode == http.StatusForbidden {
+	}
+	res.Body.Close()
+	if retry && res.StatusCode == http.StatusForbidden {
 		log.G(ctx).Infof("Received status code: %v. Refreshing URL and retrying...", res.Status)
 
 		// re-redirect and retry this once.
@@ -554,14 +567,14 @@ func (f *httpFetcher) check() error {
 		defer cancel()
 	}
 	f.urlMu.Lock()
-	url := f.url
+	url, header := f.url, f.header
 	f.urlMu.Unlock()
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return fmt.Errorf("check failed: failed to make request: %w", err)
 	}
 	req.Header = http.Header{}
-	maps.Copy(req.Header, f.header)
+	maps.Copy(req.Header, header)
 	req.Close = false
 	req.Header.Set("Range", "bytes=0-1")
 	res, err := f.tr.RoundTrip(req)
@@ -692,9 +705,19 @@ func parseRange(header string) (region, int64, error) {
 
 type Option func(*options)
 
+// WithRangePrefetch limits a speculative Cache call to its own request and
+// cancellation scope. Normal reads must never inherit its shorter deadline.
+func WithRangePrefetch(ctx context.Context) Option {
+	return func(opts *options) {
+		opts.ctx = ctx
+		opts.rangePrefetch = true
+	}
+}
+
 type options struct {
-	ctx       context.Context
-	cacheOpts []cache.Option
+	rangePrefetch bool
+	ctx           context.Context
+	cacheOpts     []cache.Option
 }
 
 func WithContext(ctx context.Context) Option {

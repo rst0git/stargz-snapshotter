@@ -34,7 +34,9 @@ import (
 
 	"github.com/containerd/containerd/v2/pkg/reference"
 	"github.com/containerd/stargz-snapshotter/cache"
+	"github.com/containerd/stargz-snapshotter/fs/readtrace"
 	"github.com/containerd/stargz-snapshotter/fs/source"
+	digest "github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
@@ -53,6 +55,8 @@ type Blob interface {
 }
 
 type blob struct {
+	digest    digest.Digest
+	trace     *readtrace.Recorder
 	fetcher   fetcher
 	fetcherMu sync.Mutex
 
@@ -202,6 +206,40 @@ func (b *blob) cacheAt(offset int64, size int64, fr fetcher, cacheOpts *options)
 	return b.fetchRange(discard, cacheOpts)
 }
 
+// cacheRange skips cached chunks and sends only contiguous misses. Even on
+// single-range registries this avoids transferring gaps between misses.
+func (b *blob) cacheRange(offset, size int64, fr fetcher, opts *options) error {
+	missing := make(map[region]io.Writer)
+	flush := func() error {
+		if len(missing) == 0 {
+			return nil
+		}
+		err := b.fetchRegions(missing, make(map[region]bool), opts)
+		clear(missing)
+		return err
+	}
+	err := b.walkChunks(region{offset, offset + size - 1}, func(reg region) error {
+		if err := opts.ctx.Err(); err != nil {
+			return err
+		}
+		if r, err := b.cache.Get(fr.genID(reg), opts.cacheOpts...); err == nil {
+			if err := r.Close(); err != nil {
+				return err
+			}
+			return flush()
+		}
+		missing[reg] = io.Discard
+		if len(missing) >= 1024 { // bound bookkeeping for very large files
+			return flush()
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return flush()
+}
+
 func (b *blob) Cache(offset int64, size int64, opts ...Option) error {
 	if b.isClosed() {
 		return fmt.Errorf("blob is already closed")
@@ -216,6 +254,15 @@ func (b *blob) Cache(offset int64, size int64, opts ...Option) error {
 	fr := b.fetcher
 	b.fetcherMu.Unlock()
 
+	if cacheOpts.rangePrefetch {
+		if offset < 0 || size <= 0 || offset > b.size-size || offset%b.chunkSize != 0 ||
+			(offset+size != b.size && size%b.chunkSize != 0) {
+			return fmt.Errorf("invalid prefetch range")
+		}
+		// The plan scheduler owns concurrency. Do not fan out again, or use an
+		// on-demand singleflight whose cancellation could affect other callers.
+		return b.cacheRange(offset, size, fr, &cacheOpts)
+	}
 	if b.prefetchChunkSize <= b.chunkSize {
 		return b.cacheAt(offset, size, fr, &cacheOpts)
 	}
@@ -314,8 +361,8 @@ func (b *blob) readFromCache(chunk region, dest []byte, offset int64, fr fetcher
 }
 
 // fetchRegions fetches all specified chunks from remote blob and puts it in the local cache.
-// It must be called from within fetchRange and need to ensure that it is inside the singleflight `Do` operation.
-func (b *blob) fetchRegions(allData map[region]io.Writer, fetched map[region]bool, opts *options) error {
+// Callers share on-demand requests via singleflight. Speculative ranges have their own deadline.
+func (b *blob) fetchRegions(allData map[region]io.Writer, fetched map[region]bool, opts *options) (retErr error) {
 	if len(allData) == 0 {
 		return nil
 	}
@@ -333,6 +380,18 @@ func (b *blob) fetchRegions(allData map[region]io.Writer, fetched map[region]boo
 	defer cancel()
 	if opts.ctx != nil {
 		fetchCtx = opts.ctx
+	}
+	// Count the response once inside singleflight. A registry may coalesce
+	// misses, or return the entire blob instead of the ranges requested.
+	trace := b.trace
+	var event readtrace.Event
+	if trace != nil {
+		start := trace.Begin()
+		event = readtrace.Event{Kind: "fetch", Layer: b.digest, Misses: len(req), ChunkSize: b.chunkSize}
+		for _, reg := range req {
+			event.Size += reg.size()
+		}
+		defer func() { trace.End(start, event, retErr) }()
 	}
 	mr, err := fr.fetch(fetchCtx, req, true)
 	if err != nil {
@@ -354,13 +413,31 @@ func (b *blob) fetchRegions(allData map[region]io.Writer, fetched map[region]boo
 		} else if err != nil {
 			return fmt.Errorf("failed to read multipart resp: %w", err)
 		}
+		if opts.rangePrefetch {
+			// A registry may ignore Range and return the entire blob. Reject
+			// it before consuming the body, even for a range starting at zero.
+			if reg != superRegion(req) {
+				return fmt.Errorf("unexpected prefetch response %v", reg)
+			}
+		}
 		if err := b.walkChunks(reg, func(chunk region) (retErr error) {
+			if opts.rangePrefetch {
+				if err := fetchCtx.Err(); err != nil {
+					return err
+				}
+				if fetched[chunk] {
+					return fmt.Errorf("duplicate prefetch chunk %v", chunk)
+				}
+			}
 			if err := b.cacheChunkData(chunk, p, fr, allData, fetched, opts); err != nil {
 				return err
 			}
 			return nil
 		}); err != nil {
 			return fmt.Errorf("failed to get chunks: %w", err)
+		}
+		if trace != nil {
+			event.Ranges = append(event.Ranges, readtrace.Range{Offset: reg.b, Size: reg.size()})
 		}
 	}
 
