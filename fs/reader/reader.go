@@ -25,6 +25,7 @@ package reader
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -227,6 +228,66 @@ func (vr *VerifiableReader) cacheWithReader(ctx context.Context, currentDepth in
 	})
 
 	return
+}
+
+// MaxPrefetchChunkSize limits the decoded buffer held by each prefetch slot.
+const MaxPrefetchChunkSize = 4 << 20
+
+type chunkDecoder struct {
+	input  *bufio.Reader
+	stream gzip.Reader
+}
+
+var chunkDecoders = sync.Pool{
+	New: func() any { return &chunkDecoder{input: bufio.NewReaderSize(nil, 256<<10)} },
+}
+
+// CacheGzipChunk fills one verified cache entry from an independent gzip
+// member. Only the verified TOC can supply the chunk digest and cache key.
+func (vr *VerifiableReader) CacheGzipChunk(id uint32, offset, size int64, src io.Reader) error {
+	if vr.isClosed() || !vr.r.verify {
+		return fmt.Errorf("expected an open verified reader")
+	}
+	f, err := vr.Metadata().OpenFile(id)
+	if err != nil {
+		return err
+	}
+	off, n, dgst, ok := f.ChunkEntryForOffset(offset)
+	if !ok || off != offset || n != size || size <= 0 || size > MaxPrefetchChunkSize {
+		return fmt.Errorf("planned chunk does not match the verified TOC")
+	}
+	key := genID(id, off, n)
+	if hit, err := vr.r.cache.Get(key); err == nil {
+		return hit.Close()
+	}
+
+	// Read only this member, even when a tar header follows it.
+	decoder := chunkDecoders.Get().(*chunkDecoder)
+	defer func() {
+		// The section reader captures the layer and its context.
+		decoder.input.Reset(nil)
+		chunkDecoders.Put(decoder)
+	}()
+	decoder.input.Reset(src)
+	r := &decoder.stream
+	if err := r.Reset(decoder.input); err != nil {
+		return err
+	}
+	defer r.Close()
+	r.Multistream(false)
+	// Verify once and pass the whole buffer to the cache in one write.
+	buf := vr.r.bufPool.Get().(*bytes.Buffer)
+	defer vr.r.putBuffer(buf)
+	buf.Reset()
+	buf.Grow(int(n))
+	data := buf.Bytes()[:n]
+	if _, err := io.ReadFull(r, data); err != nil {
+		return err
+	}
+	if err := vr.r.verifyChunk(id, data, dgst); err != nil {
+		return err
+	}
+	return vr.r.cacheData(data, key, cache.Direct())
 }
 
 func (vr *VerifiableReader) readAndCache(id uint32, fr io.Reader, chunkOffset, chunkSize int64, chunkDigest string, opts ...cache.Option) (retErr error) {
@@ -800,22 +861,27 @@ func (gr *reader) verifyOneChunk(entryID uint32, ip []byte, chunkDigestStr strin
 	return nil
 }
 
-func (gr *reader) cacheData(ip []byte, cacheID string) {
-	if w, err := gr.cache.Add(cacheID); err == nil {
-		if cn, err := w.Write(ip); err != nil || cn != len(ip) {
-			w.Abort()
-		} else {
-			w.Commit()
-		}
-		w.Close()
+func (gr *reader) cacheData(ip []byte, cacheID string, opts ...cache.Option) error {
+	w, err := gr.cache.Add(cacheID, opts...)
+	if err != nil {
+		return err
 	}
+	defer w.Close()
+	if n, err := w.Write(ip); err != nil || n != len(ip) {
+		w.Abort()
+		if err != nil {
+			return err
+		}
+		return io.ErrShortWrite
+	}
+	return w.Commit()
 }
 
 func (gr *reader) verifyAndCache(entryID uint32, ip []byte, chunkDigestStr string, cacheID string) error {
 	if err := gr.verifyOneChunk(entryID, ip, chunkDigestStr); err != nil {
 		return err
 	}
-	gr.cacheData(ip, cacheID)
+	_ = gr.cacheData(ip, cacheID) // Caching an on-demand read is best effort.
 	return nil
 }
 

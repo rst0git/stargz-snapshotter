@@ -908,6 +908,51 @@ func TestTraceCompressedMisses(t *testing.T) {
 	}
 }
 
+func TestReadAtCacheOnly(t *testing.T) {
+	data := []byte(sampleData1)
+	server := multiRoundTripper(t, data)
+	calls := 0
+	b := makeTestBlob(t, int64(len(data)), 3, 0, func(r *http.Request) *http.Response {
+		calls++
+		return server(r)
+	})
+	defer b.Close()
+	if err := b.Cache(0, 3); err != nil {
+		t.Fatal(err)
+	}
+	var buf [4]byte
+	if _, err := b.ReadAt(buf[:], 0, WithCacheOnly()); err == nil || calls != 1 {
+		t.Fatalf("partial miss should fail locally: calls=%d err=%v", calls, err)
+	}
+	if n, err := b.ReadAt(buf[:3], 0, WithCacheOnly()); err != nil || n != 3 || !bytes.Equal(buf[:3], data[:3]) {
+		t.Fatalf("bad cached read: %d %v", n, err)
+	}
+	if n, err := b.ReadAt(buf[:], 0); err != nil || n != len(buf) || !bytes.Equal(buf[:], data[:4]) {
+		t.Fatalf("ordinary read: %d %v", n, err)
+	}
+	if calls != 2 {
+		t.Fatalf("ordinary read did not fetch just the missing block: %d", calls)
+	}
+}
+
+func TestPlannedBlockCopy(t *testing.T) {
+	for _, size := range []int{1, prefetchBufferSize, prefetchBufferSize + 1} {
+		payload := bytes.Repeat([]byte("a"), size)
+		src := bytes.NewReader(append(payload, 'b'))
+		var dst bytes.Buffer
+		if err := copyChunk(&dst, src, int64(size), true); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(dst.Bytes(), payload) || src.Len() != 1 {
+			t.Fatalf("wrong block boundary for %d bytes", size)
+		}
+	}
+	var dst bytes.Buffer
+	if err := copyChunk(&dst, strings.NewReader("x"), 2, true); err == nil || dst.Len() != 0 {
+		t.Fatal("wrote a truncated prefetch block")
+	}
+}
+
 func TestRangePrefetchSkipsCachedChunks(t *testing.T) {
 	data := []byte(sampleData1)
 	var requests []string

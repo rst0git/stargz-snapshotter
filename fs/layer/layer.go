@@ -244,6 +244,7 @@ func newCache(root string, cacheType string, cfg config.Config) (cache.BlobCache
 		cachePath,
 		cache.DirectoryCacheConfig{
 			SyncAdd:      dcc.SyncAdd,
+			NoPoll:       dcc.NoPoll,
 			DataCache:    dCache,
 			FdCache:      fCache,
 			BufPool:      bufPool,
@@ -547,6 +548,11 @@ func (l *layer) prefetch(ctx context.Context, prefetchSize int64) error {
 	} else if prefetchSize > l.blob.Size() {
 		// adjust prefetch size not to exceed the whole layer size
 		prefetchSize = l.blob.Size()
+	}
+
+	// An empty prefix has no blocks to align or files to decode.
+	if prefetchSize == 0 {
+		return nil
 	}
 
 	threshold := l.resolver.config.PrefetchAsyncSize

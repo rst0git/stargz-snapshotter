@@ -35,9 +35,10 @@ const (
 
 // RangePrefetchConfig selects optional local plans for verified, digest-pinned images.
 type RangePrefetchConfig struct {
-	Plans       []string `toml:"plans" json:"plans"`
-	MaxBytes    int64    `toml:"max_bytes" json:"max_bytes"`
-	Concurrency int      `toml:"concurrency" json:"concurrency"`
+	MaxDecodedBytes int64    `toml:"max_decoded_bytes" json:"max_decoded_bytes"`
+	Plans           []string `toml:"plans" json:"plans"`
+	MaxBytes        int64    `toml:"max_bytes" json:"max_bytes"`
+	Concurrency     int      `toml:"concurrency" json:"concurrency"`
 }
 
 // Config is configuration for stargz snapshotter filesystem.
@@ -145,6 +146,9 @@ type BlobConfig struct {
 
 // DirectoryCacheConfig is configuration for the disk-based cache.
 type DirectoryCacheConfig struct {
+	// NoPoll opens regular cache files without registering them for polling.
+	NoPoll bool `toml:"no_poll" json:"no_poll"`
+
 	// MaxLRUCacheEntry is the number of entries of LRU cache to cache data on memory. Default is 10.
 	MaxLRUCacheEntry int `toml:"max_lru_cache_entry" json:"max_lru_cache_entry"`
 
@@ -164,6 +168,9 @@ type DirectoryCacheConfig struct {
 
 // FuseConfig is configuration for FUSE fs.
 type FuseConfig struct {
+	// DisableSplice skips pipe setup for replies already in memory.
+	DisableSplice bool `toml:"disable_splice" json:"disable_splice"`
+
 	// AttrTimeout defines overall timeout attribute for a file system in seconds.
 	AttrTimeout int64 `toml:"attr_timeout" json:"attr_timeout"`
 

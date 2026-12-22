@@ -30,9 +30,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/containerd/stargz-snapshotter/cache"
+	"github.com/containerd/stargz-snapshotter/fs/reader"
 	"github.com/containerd/stargz-snapshotter/fs/readtrace"
+	"github.com/containerd/stargz-snapshotter/metadata"
 	memorymetadata "github.com/containerd/stargz-snapshotter/metadata/memory"
+	tutil "github.com/containerd/stargz-snapshotter/util/testutil"
 	digest "github.com/opencontainers/go-digest"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 func TestLayer(t *testing.T) {
@@ -110,5 +115,42 @@ func TestTraceShortRead(t *testing.T) {
 	}
 	if event.Kind != "read" || event.Layer != testStateLayerDigest || event.Path != "test" || event.Offset != 3 || event.Size != 2 {
 		t.Fatalf("unexpected read: %+v", event)
+	}
+}
+
+type withoutLandmarks struct{ metadata.Reader }
+
+func (withoutLandmarks) GetChild(uint32, string) (uint32, metadata.Attr, error) {
+	return 0, metadata.Attr{}, os.ErrNotExist
+}
+
+func TestEmptyPrefetch(t *testing.T) {
+	sr, toc, err := tutil.BuildEStargz([]tutil.TarEntry{tutil.File("module", "data")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := memorymetadata.NewReader(sr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vr, err := reader.NewReader(withoutLandmarks{meta}, cache.NewMemoryCache(), testStateLayerDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vr.Close()
+	blob := newBlob(t, sr)
+	blob.calledPrefetchSize = -1
+	l := newLayer(&Resolver{prefetchTimeout: time.Second}, ocispec.Descriptor{Digest: testStateLayerDigest}, &blobRef{blob, func(bool) {}}, vr, passThroughConfig{}, false)
+	if err := l.Verify(toc); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.prefetch(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if blob.calledPrefetchSize != -1 {
+		t.Fatal("empty prefix requested blob data")
+	}
+	if err := l.WaitForPrefetchCompletion(); err != nil {
+		t.Fatal(err)
 	}
 }

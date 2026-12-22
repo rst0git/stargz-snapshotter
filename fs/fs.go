@@ -197,6 +197,7 @@ func NewFilesystem(root string, cfg config.Config, opts ...Option) (_ snapshot.F
 		noprefetch:            cfg.NoPrefetch,
 		noBackgroundFetch:     cfg.NoBackgroundFetch,
 		debug:                 cfg.Debug,
+		disableSplice:         cfg.DisableSplice,
 		layer:                 make(map[string]layer.Layer),
 		backgroundTaskManager: tm,
 		allowNoVerification:   cfg.AllowNoVerification,
@@ -213,6 +214,7 @@ type filesystem struct {
 	noprefetch            bool
 	noBackgroundFetch     bool
 	debug                 bool
+	disableSplice         bool
 	layer                 map[string]layer.Layer
 	layerMu               sync.Mutex
 	backgroundTaskManager *task.BackgroundTaskManager
@@ -359,10 +361,11 @@ func (fs *filesystem) Mount(ctx context.Context, mountpoint string, labels map[s
 		NullPermissions: true,
 	})
 	mountOpts := &fuse.MountOptions{
-		AllowOther:  true,     // allow users other than root&mounter to access fs
-		FsName:      "stargz", // name this filesystem as "stargz"
-		Debug:       fs.debug,
-		DirectMount: true,
+		DisableSplice: fs.disableSplice,
+		AllowOther:    true,     // allow users other than root&mounter to access fs
+		FsName:        "stargz", // name this filesystem as "stargz"
+		Debug:         fs.debug,
+		DirectMount:   true,
 	}
 	server, err := fuse.NewServer(rawFS, mountpoint, mountOpts)
 	if err != nil {

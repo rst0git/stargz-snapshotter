@@ -71,6 +71,16 @@ func TestDirectoryCache(t *testing.T) {
 	testCache(t, "dir-with-small-mem", newCache)
 }
 
+func TestDirectoryCacheNoPoll(t *testing.T) {
+	testCache(t, "direct-no-poll", func() (BlobCache, cleanFunc) {
+		c, err := NewDirectoryCache(t.TempDir(), DirectoryCacheConfig{Direct: true, NoPoll: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c, func() { c.Close() }
+	})
+}
+
 func TestMemoryCache(t *testing.T) {
 	testCache(t, "memory", func() (BlobCache, cleanFunc) { return NewMemoryCache(), func() {} })
 }
