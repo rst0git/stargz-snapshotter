@@ -540,7 +540,7 @@ func (f *httpFetcher) fetch(ctx context.Context, rs []region, retry bool) (multi
 		return newSinglePartReader(reg, res.Body), nil
 	}
 	res.Body.Close()
-	if retry && res.StatusCode == http.StatusForbidden {
+	if retry && urlExpired(res.StatusCode) {
 		log.G(ctx).Infof("Received status code: %v. Refreshing URL and retrying...", res.Status)
 
 		// re-redirect and retry this once.
@@ -588,7 +588,7 @@ func (f *httpFetcher) check() error {
 	switch res.StatusCode {
 	case http.StatusOK, http.StatusPartialContent:
 		return nil
-	case http.StatusForbidden:
+	case http.StatusForbidden, http.StatusUnauthorized:
 		// Try to re-redirect this blob
 		rCtx := context.Background()
 		if f.timeout > 0 {
@@ -603,6 +603,16 @@ func (f *httpFetcher) check() error {
 	}
 
 	return fmt.Errorf("unexpected status code %v", res.StatusCode)
+}
+
+// urlExpired reports whether a response to the fetcher's URL means the URL, or
+// the authorization it carries, is no longer valid. A registry redirects blob
+// reads to a signed URL that expires; storage behind it answers 403 or, on
+// some registries, 401. The transport already retries a 401 from the registry
+// itself with refreshed credentials, so a 401 reaching here comes from the
+// redirected location, which only a new redirect can renew.
+func urlExpired(status int) bool {
+	return status == http.StatusForbidden || status == http.StatusUnauthorized
 }
 
 func (f *httpFetcher) refreshURL(ctx context.Context) error {

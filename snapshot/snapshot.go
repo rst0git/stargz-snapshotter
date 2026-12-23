@@ -744,10 +744,27 @@ func (o *snapshotter) checkAvailability(ctx context.Context, key string) bool {
 	return true
 }
 
+type restoringKey struct{}
+
+// WithRestoring marks ctx as remounting existing remote snapshots after the
+// snapshotter restarted. Containers may already be running on those mounts
+// and have read what they need at startup, so a filesystem can skip work that
+// only speeds up a first start, such as prefetching a startup plan.
+func WithRestoring(ctx context.Context) context.Context {
+	return context.WithValue(ctx, restoringKey{}, true)
+}
+
+// IsRestoring reports whether ctx was marked by WithRestoring.
+func IsRestoring(ctx context.Context) bool {
+	restoring, _ := ctx.Value(restoringKey{}).(bool)
+	return restoring
+}
+
 func (o *snapshotter) restoreRemoteSnapshot(ctx context.Context) error {
 	if o.noRestore {
 		return nil
 	}
+	ctx = WithRestoring(ctx)
 
 	mounts, err := mountinfo.GetMounts(nil)
 	if err != nil {

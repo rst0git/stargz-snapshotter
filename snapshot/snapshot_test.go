@@ -718,3 +718,49 @@ func TestOverlayView(t *testing.T) {
 		t.Errorf("expected option %q but received %q", expected, m.Options[0])
 	}
 }
+
+// ctxFs records, for each Mount, whether the context marked a restore.
+type ctxFs struct {
+	restoring []bool
+}
+
+func (fs *ctxFs) Mount(ctx context.Context, mountpoint string, labels map[string]string) error {
+	fs.restoring = append(fs.restoring, IsRestoring(ctx))
+	return nil
+}
+
+func (fs *ctxFs) Check(ctx context.Context, mountpoint string, labels map[string]string) error {
+	return nil
+}
+
+func (fs *ctxFs) Unmount(ctx context.Context, mountpoint string) error {
+	return nil
+}
+
+func TestRestoreMarksContext(t *testing.T) {
+	ctx := context.TODO()
+	root := t.TempDir()
+	first := &ctxFs{}
+	sn, err := NewSnapshotter(ctx, root, first)
+	if err != nil {
+		t.Fatalf("failed to make new remote snapshotter: %q", err)
+	}
+	prepareWithTarget(t, sn, "testTarget", "/tmp/prepareTarget", "", nil)
+	if err := sn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(first.restoring) != 1 || first.restoring[0] {
+		t.Fatalf("prepare mounted with restoring=%v; want one mount, not restoring", first.restoring)
+	}
+
+	// A new snapshotter on the same root remounts the remote snapshot.
+	second := &ctxFs{}
+	sn, err = NewSnapshotter(ctx, root, second)
+	if err != nil {
+		t.Fatalf("failed to restart remote snapshotter: %q", err)
+	}
+	defer sn.Close()
+	if len(second.restoring) != 1 || !second.restoring[0] {
+		t.Fatalf("restore mounted with restoring=%v; want one mount, restoring", second.restoring)
+	}
+}

@@ -483,6 +483,63 @@ func TestCheck(t *testing.T) {
 	}
 }
 
+// expiringRoundTripper redirects blobURL to a signed location that answers
+// status until a new redirect issues a fresh one.
+type expiringRoundTripper struct {
+	status    int
+	redirects int
+}
+
+func (e *expiringRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	empty := io.NopCloser(bytes.NewReader([]byte{}))
+	switch req.URL.String() {
+	case "https://registry/blob":
+		e.redirects++
+		header := make(http.Header)
+		header.Set("Location", fmt.Sprintf("https://storage/blob?sig=%d", e.redirects))
+		return &http.Response{StatusCode: http.StatusTemporaryRedirect, Header: header, Body: empty}, nil
+	case "https://storage/blob?sig=0":
+		return &http.Response{StatusCode: e.status, Header: make(http.Header), Body: empty}, nil
+	}
+	header := make(http.Header)
+	header.Set("Content-Range", "bytes 0-1/4")
+	header.Set("Content-Type", "application/octet-stream")
+	return &http.Response{StatusCode: http.StatusPartialContent, Header: header,
+		Body: io.NopCloser(bytes.NewReader([]byte("te")))}, nil
+}
+
+func TestFetchRefreshesExpiredURL(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusUnauthorized} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			tr := &expiringRoundTripper{status: status}
+			f := &httpFetcher{url: "https://storage/blob?sig=0", blobURL: "https://registry/blob", tr: tr}
+			mr, err := f.fetch(context.Background(), []region{{b: 0, e: 1}}, true)
+			if err != nil {
+				t.Fatalf("fetch failed: %v", err)
+			}
+			mr.Close()
+			if tr.redirects != 1 || f.url != "https://storage/blob?sig=1" {
+				t.Fatalf("got %d redirects and url %q; want 1 and the new signed url", tr.redirects, f.url)
+			}
+			if err := (&httpFetcher{url: "https://storage/blob?sig=0", blobURL: "https://registry/blob",
+				tr: &expiringRoundTripper{status: status}}).check(); err != nil {
+				t.Fatalf("check failed: %v", err)
+			}
+		})
+	}
+}
+
+func TestFetchDoesNotRefreshOnOtherErrors(t *testing.T) {
+	tr := &expiringRoundTripper{status: http.StatusNotFound}
+	f := &httpFetcher{url: "https://storage/blob?sig=0", blobURL: "https://registry/blob", tr: tr}
+	if _, err := f.fetch(context.Background(), []region{{b: 0, e: 1}}, true); err == nil {
+		t.Fatal("fetch succeeded; wanted an error for 404")
+	}
+	if tr.redirects != 0 {
+		t.Fatalf("got %d redirects; want none for 404", tr.redirects)
+	}
+}
+
 type breakRoundTripper struct {
 	success bool
 }
