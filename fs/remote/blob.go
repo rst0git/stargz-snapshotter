@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/containerd/containerd/v2/pkg/reference"
+	"github.com/containerd/log"
 	"github.com/containerd/stargz-snapshotter/cache"
 	"github.com/containerd/stargz-snapshotter/fs/readtrace"
 	"github.com/containerd/stargz-snapshotter/fs/source"
@@ -362,6 +363,14 @@ func (b *blob) readFromCache(chunk region, dest []byte, offset int64, fr fetcher
 
 // fetchRegions fetches all specified chunks from remote blob and puts it in the local cache.
 // Callers share on-demand requests via singleflight. Speculative ranges have their own deadline.
+// bodyRetries bounds how often an on-demand read requests again the chunks
+// whose response body broke off. Errors before the response headers are
+// already retried by the registry client.
+const bodyRetries = 3
+
+// bodyRetryWait is the first wait before such a retry; it doubles each time.
+var bodyRetryWait = 500 * time.Millisecond
+
 func (b *blob) fetchRegions(allData map[region]io.Writer, fetched map[region]bool, opts *options) (retErr error) {
 	if len(allData) == 0 {
 		return nil
@@ -393,12 +402,43 @@ func (b *blob) fetchRegions(allData map[region]io.Writer, fetched map[region]boo
 		}
 		defer func() { trace.End(start, event, retErr) }()
 	}
-	mr, err := fr.fetch(fetchCtx, req, true)
-	if err != nil {
-		return err
+	for attempt := 0; ; attempt++ {
+		mr, err := fr.fetch(fetchCtx, req, true)
+		if err != nil {
+			return err
+		}
+		err = b.readRegions(fetchCtx, mr, req, fr, allData, fetched, opts, &event)
+		mr.Close()
+		if err == nil {
+			return nil
+		}
+		// A planned prefetch falls back to lazy reads on failure. Only an
+		// on-demand read, whose failure reaches the application as EIO, waits
+		// for the chunks again.
+		if opts.rangePrefetch || attempt == bodyRetries || fetchCtx.Err() != nil {
+			return err
+		}
+		req = req[:0]
+		for reg, ok := range fetched {
+			if !ok {
+				req = append(req, reg)
+				if bw, isBuffer := allData[reg].(*bytesWriter); isBuffer {
+					bw.current = 0 // rewrite the chunk from its start
+				}
+			}
+		}
+		wait := bodyRetryWait << attempt
+		log.G(fetchCtx).WithError(err).Warnf("response broke off; requesting %d chunks again in %v", len(req), wait)
+		select {
+		case <-time.After(wait):
+		case <-fetchCtx.Done():
+			return err
+		}
 	}
-	defer mr.Close()
+}
 
+// readRegions caches the chunks of one response and marks them fetched.
+func (b *blob) readRegions(fetchCtx context.Context, mr multipartReadCloser, req []region, fr fetcher, allData map[region]io.Writer, fetched map[region]bool, opts *options, event *readtrace.Event) error {
 	// Update the check timer because we succeeded to access the blob
 	b.lastCheckMu.Lock()
 	b.lastCheck = time.Now()
@@ -436,7 +476,7 @@ func (b *blob) fetchRegions(allData map[region]io.Writer, fetched map[region]boo
 		}); err != nil {
 			return fmt.Errorf("failed to get chunks: %w", err)
 		}
-		if trace != nil {
+		if b.trace != nil {
 			event.Ranges = append(event.Ranges, readtrace.Range{Offset: reg.b, Size: reg.size()})
 		}
 	}
@@ -455,7 +495,6 @@ func (b *blob) fetchRegions(allData map[region]io.Writer, fetched map[region]boo
 	return nil
 }
 
-// fetchRange fetches all specified chunks from local cache and remote blob.
 func (b *blob) fetchRange(allData map[region]io.Writer, opts *options) error {
 	if len(allData) == 0 {
 		return nil

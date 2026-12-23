@@ -265,6 +265,8 @@ func checkAllCached(t *testing.T, r *blob, offset, size int64) {
 
 // Tests ReadAt method for failure cases.
 func TestFailReadAt(t *testing.T) {
+	defer func(wait time.Duration) { bodyRetryWait = wait }(bodyRetryWait)
+	bodyRetryWait = time.Millisecond
 
 	// test failed http respose.
 	r := makeTestBlob(t, int64(len(sampleData1)), sampleChunkSize, defaultPrefetchChunkSize, failRoundTripper())
@@ -1020,5 +1022,64 @@ func TestRangePrefetchCancellationIsLocal(t *testing.T) {
 	cancel()
 	if err := <-done; err == nil {
 		t.Fatal("prefetch did not report failure")
+	}
+}
+
+// truncatedBody returns the first n bytes of body, then fails as a reset
+// connection would.
+type truncatedBody struct {
+	r io.Reader
+}
+
+func (b *truncatedBody) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if err == io.EOF {
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+func (b *truncatedBody) Close() error { return nil }
+
+func TestReadAtRetriesBrokenBody(t *testing.T) {
+	defer func(wait time.Duration) { bodyRetryWait = wait }(bodyRetryWait)
+	bodyRetryWait = time.Millisecond
+	data := []byte(sampleData1)
+	server := multiRoundTripper(t, data, allowMultiRange(false))
+	var requests []string
+	b := makeTestBlob(t, int64(len(data)), 3, 0, func(r *http.Request) *http.Response {
+		requests = append(requests, r.Header.Get("Range"))
+		res := server(r)
+		if len(requests) == 1 {
+			// Deliver the first chunk and part of the second, then break off.
+			res.Body = &truncatedBody{r: io.LimitReader(res.Body, 4)}
+		}
+		return res
+	})
+	defer b.Close()
+	checkRead(t, data, b, 0, b.size)
+	if !slices.Equal(requests, []string{"bytes=0-9", "bytes=3-9"}) {
+		t.Fatalf("unexpected ranges: %v", requests)
+	}
+}
+
+func TestRangePrefetchDoesNotRetryBrokenBody(t *testing.T) {
+	defer func(wait time.Duration) { bodyRetryWait = wait }(bodyRetryWait)
+	bodyRetryWait = time.Millisecond
+	data := []byte(sampleData1)
+	server := multiRoundTripper(t, data, allowMultiRange(false))
+	requests := 0
+	b := makeTestBlob(t, int64(len(data)), 3, 0, func(r *http.Request) *http.Response {
+		requests++
+		res := server(r)
+		res.Body = &truncatedBody{r: io.LimitReader(res.Body, 4)}
+		return res
+	})
+	defer b.Close()
+	if err := b.Cache(0, b.size, WithRangePrefetch(t.Context())); err == nil {
+		t.Fatal("prefetch succeeded on a broken body")
+	}
+	if requests != 1 {
+		t.Fatalf("prefetch made %d requests; want 1", requests)
 	}
 }
