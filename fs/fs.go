@@ -324,7 +324,11 @@ func (fs *filesystem) Mount(ctx context.Context, mountpoint string, labels map[s
 			return fmt.Errorf("invalid stargz layer: %w", err)
 		}
 		log.G(ctx).Debugf("verified")
-		if err := layer.PrefetchRanges(ctx, l); err != nil {
+		// A restart remounts every remote snapshot before the snapshotter
+		// serves again; waiting for a startup plan there only delays it.
+		if snapshot.IsRestoring(ctx) {
+			log.G(ctx).Debug("range prefetch skipped while restoring mounts")
+		} else if err := layer.PrefetchRanges(ctx, l); err != nil {
 			log.G(ctx).WithError(err).Warn("range prefetch incomplete, continuing with lazy reads")
 		}
 	} else if _, ok := labels[config.TargetSkipVerifyLabel]; ok && fs.allowNoVerification {
