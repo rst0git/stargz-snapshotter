@@ -978,6 +978,26 @@ func TestRangePrefetchSkipsCachedChunks(t *testing.T) {
 	}
 }
 
+func TestRangePrefetchObservesRequestedBytes(t *testing.T) {
+	data := []byte(sampleData1)
+	b := makeTestBlob(t, int64(len(data)), 3, 0, multiRoundTripper(t, data, allowMultiRange(false)))
+	defer b.Close()
+	if err := b.Cache(3, 3); err != nil {
+		t.Fatal(err)
+	}
+	var sizes []int64
+	observe := WithFetchObserver(func(size int64) { sizes = append(sizes, size) })
+	for range 2 {
+		if err := b.Cache(0, b.size, WithRangePrefetch(t.Context()), observe); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The cached chunk splits the first call; the second call is all hits.
+	if !slices.Equal(sizes, []int64{3, 4}) {
+		t.Fatalf("observed %v; want [3 4]", sizes)
+	}
+}
+
 func TestRangePrefetchRejectsFullResponse(t *testing.T) {
 	data := []byte(sampleData1)
 	server := multiRoundTripper(t, data)
