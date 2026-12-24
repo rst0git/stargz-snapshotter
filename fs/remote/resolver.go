@@ -724,6 +724,13 @@ func WithRangePrefetch(ctx context.Context) Option {
 	}
 }
 
+// WithFetchObserver calls fn with the size of each request that a range
+// prefetch is about to send. Cached chunks are skipped and not counted, so a
+// caller can charge a rate limit for the bytes it actually requested.
+func WithFetchObserver(fn func(size int64)) Option {
+	return func(opts *options) { opts.observeFetch = fn }
+}
+
 // WithCacheOnly makes ReadAt fail on a cache miss without contacting the registry.
 func WithCacheOnly() Option {
 	return func(opts *options) { opts.cacheOnly = true }
@@ -732,6 +739,7 @@ func WithCacheOnly() Option {
 type options struct {
 	cacheOnly     bool
 	rangePrefetch bool
+	observeFetch  func(size int64)
 	ctx           context.Context
 	cacheOpts     []cache.Option
 }

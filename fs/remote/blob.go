@@ -215,6 +215,13 @@ func (b *blob) cacheRange(offset, size int64, fr fetcher, opts *options) error {
 		if len(missing) == 0 {
 			return nil
 		}
+		if opts.observeFetch != nil {
+			var size int64
+			for reg := range missing {
+				size += reg.size()
+			}
+			opts.observeFetch(size)
+		}
 		err := b.fetchRegions(missing, make(map[region]bool), opts)
 		clear(missing)
 		return err
