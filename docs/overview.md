@@ -117,6 +117,52 @@ root@1d43741b8d29:/go# cat /.stargz-snapshotter/*
 {"digest":"sha256:f077511be7d385c17ba88980379c5cd0aab7068844dffa7a1cefbf68cc3daea3","size":580,"fetchedSize":580,"fetchedPercent":100}
 ```
 
+## Background fetch
+
+By default, the background fetch reads each mounted layer once, decodes and
+verifies every file into the filesystem cache, and stops at its first error.
+Its requests pause whenever a file read or mount is running, and each request
+is limited to 120 seconds. A large layer can therefore remain incomplete, and
+the running container keeps depending on the registry for the remaining files.
+
+The compressed mode copies the layer blob into the cache of compressed chunks
+that on-demand reads already use. It does not decode anything. A read takes
+the chunks from that cache and decodes and verifies them against the TOC in
+the same way as after an on-demand fetch, so verification still covers every
+byte that reaches a container. Failed requests are retried with a jittered
+backoff of up to two minutes until the whole blob is cached or the layer is
+unmounted. The daemon then logs `completed compressed background fetch` once
+for the layer, `fetchedPercent` reaches `100`, and the snapshotter stops
+checking the registry connection for this layer.
+
+```toml
+no_background_fetch = false
+
+[background_fetch]
+mode = "compressed"
+max_bytes_per_sec = 104857600 # all layers together; 0 is unlimited
+delay_sec = 30                # wait after mounting each layer
+span_bytes = 16777216         # bytes per request
+max_concurrency = 4           # requests in flight for all layers together
+```
+
+| Field | Meaning |
+| --- | --- |
+| `mode` | `compressed` selects this mode. Leaving it empty keeps the default behaviour |
+| `max_bytes_per_sec` | Average rate of compressed background requests, shared by all layers. Cached chunks do not count. The default 0 means no limit |
+| `delay_sec` | Seconds to wait after mounting a layer before fetching it. The default is 0 |
+| `span_bytes` | Size of each request, rounded down to a multiple of `[blob].chunk_size`. The default is 16 MiB |
+| `max_concurrency` | Maximum requests in flight for all layers together. The default is 4 and the allowed range is 1 to 16 |
+
+Unlike the default mode, these requests do not pause during file reads, so
+use `max_bytes_per_sec` and `delay_sec` to leave bandwidth for container
+startup. When more layers wait than requests are allowed, layers named by a
+`[range_prefetch]` plan go first, followed by the largest layers. Chunks that
+are already cached are skipped, including those fetched by on-demand reads.
+A read and a background request that run at the same moment can still fetch
+the same chunk twice. The compressed cache needs disk space for the whole
+blob. An invalid value logs a warning and keeps the default mode.
+
 ## Fuse Manager
 
 The fuse manager is designed to maintain the availability of running containers by managing the lifecycle of FUSE mountpoints independently from the stargz snapshotter.

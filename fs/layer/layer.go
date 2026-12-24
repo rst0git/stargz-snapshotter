@@ -133,6 +133,7 @@ type Resolver struct {
 	resolver                *remote.Resolver
 	prefetchTimeout         time.Duration
 	rangePlans              *rangePlans
+	compressedFetch         *compressedFetcher
 	layerCache              *cacheutil.TTLCache
 	layerCacheMu            sync.Mutex
 	blobCache               *cacheutil.TTLCache
@@ -195,6 +196,7 @@ func NewResolver(root string, backgroundTaskManager *task.BackgroundTaskManager,
 		blobCache:               blobCache,
 		prefetchTimeout:         prefetchTimeout,
 		rangePlans:              loadRangePlans(cfg),
+		compressedFetch:         newCompressedFetcher(cfg),
 		backgroundTaskManager:   backgroundTaskManager,
 		config:                  cfg,
 		resolveLock:             new(namedmutex.NamedMutex),
@@ -410,7 +412,10 @@ func newLayer(
 	pth passThroughConfig,
 	logFileAccess bool,
 ) *layer {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &layer{
+		fetchCtx:         ctx,
+		cancelFetch:      cancel,
 		resolver:         resolver,
 		desc:             desc,
 		blob:             blob,
@@ -439,6 +444,10 @@ type layer struct {
 
 	closed   bool
 	closedMu sync.Mutex
+
+	// fetchCtx is cancelled on close to stop a compressed background fetch.
+	fetchCtx    context.Context
+	cancelFetch context.CancelFunc
 
 	prefetchOnce        sync.Once
 	backgroundFetchOnce sync.Once
@@ -602,6 +611,10 @@ func (l *layer) WaitForPrefetchCompletion() error {
 func (l *layer) BackgroundFetch() (err error) {
 	l.backgroundFetchOnce.Do(func() {
 		ctx := context.Background()
+		if f := l.resolver.compressedFetch; f != nil {
+			err = l.backgroundFetchCompressed(f)
+			return
+		}
 		err = l.backgroundFetch(ctx)
 		if err != nil {
 			log.G(ctx).WithError(err).Warnf("failed to fetch whole layer=%v", l.desc.Digest)
@@ -610,6 +623,33 @@ func (l *layer) BackgroundFetch() (err error) {
 		log.G(ctx).Debug("completed to fetch all layer data in background")
 	})
 	return
+}
+
+// backgroundFetchCompressed blocks until the compressed cache holds the whole
+// blob or the layer is closed. Completion makes FetchedSize equal Size, so
+// filesystem checks stop contacting the registry for this layer.
+func (l *layer) backgroundFetchCompressed(f *compressedFetcher) error {
+	ctx := log.WithLogger(l.fetchCtx, log.G(l.fetchCtx).WithField("layer", l.desc.Digest))
+	if l.isClosed() {
+		return fmt.Errorf("layer is already closed")
+	}
+	prio := fetchPriority{size: l.blob.Size()}
+	if p := l.resolver.rangePlans; p != nil {
+		_, prio.planned = p.images[l.manifest][l.desc.Digest]
+	}
+	start := time.Now()
+	if err := f.run(ctx, l.blob, prio); err != nil {
+		return fmt.Errorf("background fetch stopped: %w", err)
+	}
+	commonmetrics.WriteLatencyLogValue(ctx, l.desc.Digest, commonmetrics.BackgroundFetchTotal, start)
+	fetched, size := l.blob.FetchedSize(), l.blob.Size()
+	entry := log.G(ctx).WithFields(log.Fields{"size": size, "fetchedSize": fetched, "elapsed": time.Since(start)})
+	if fetched != size {
+		entry.Warn("compressed background fetch finished with uncached bytes")
+		return fmt.Errorf("fetched %d of %d bytes", fetched, size)
+	}
+	entry.Info("completed compressed background fetch")
+	return nil
 }
 
 func (l *layer) backgroundFetch(ctx context.Context) error {
@@ -669,6 +709,7 @@ func (l *layer) close() error {
 		return nil
 	}
 	l.closed = true
+	l.cancelFetch()
 	defer l.blob.done(true) // Close reader first, then close the blob
 	l.verifiableReader.Close()
 	if l.r != nil {

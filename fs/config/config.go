@@ -41,6 +41,36 @@ type RangePrefetchConfig struct {
 	Concurrency     int      `toml:"concurrency" json:"concurrency"`
 }
 
+// BackgroundFetchCompressed selects the background fetch mode that fills only
+// the compressed cache.
+const BackgroundFetchCompressed = "compressed"
+
+// BackgroundFetchConfig selects how the background fetch fills the caches of a
+// mounted layer. The zero value keeps the original behaviour, which decodes
+// the whole layer into the filesystem cache once and gives up on its first error.
+type BackgroundFetchConfig struct {
+	// Mode "compressed" copies the layer blob into the compressed cache only,
+	// retrying failed spans until the layer is complete or closed. Reads still
+	// decode and verify chunks. Empty keeps the original behaviour.
+	Mode string `toml:"mode" json:"mode"`
+
+	// MaxBytesPerSec limits the bytes requested by compressed background fetches
+	// of all layers together. Default is 0 (unlimited).
+	MaxBytesPerSec int64 `toml:"max_bytes_per_sec" json:"max_bytes_per_sec"`
+
+	// DelaySec delays the start of each layer's compressed background fetch.
+	// Default is 0.
+	DelaySec int64 `toml:"delay_sec" json:"delay_sec"`
+
+	// SpanBytes is the size of each compressed background request, rounded down
+	// to a multiple of the blob chunk size. Default is 16 MiB.
+	SpanBytes int64 `toml:"span_bytes" json:"span_bytes"`
+
+	// MaxConcurrency is the maximum number of compressed background requests
+	// of all layers together. Default is 4; the allowed range is 1 to 16.
+	MaxConcurrency int `toml:"max_concurrency" json:"max_concurrency"`
+}
+
 // Config is configuration for stargz snapshotter filesystem.
 type Config struct {
 	// Type of cache for compressed contents fetched from the registry. "memory" stores them on memory.
@@ -75,6 +105,9 @@ type Config struct {
 
 	// NoBackgroundFetch disables the behaviour of fetching the entire layer contents in background. Default is false.
 	NoBackgroundFetch bool `toml:"no_background_fetch" json:"no_background_fetch"`
+
+	// BackgroundFetch selects how the background fetch fills the caches.
+	BackgroundFetch BackgroundFetchConfig `toml:"background_fetch" json:"background_fetch"`
 
 	// Debug enables filesystem debug log.
 	Debug bool `toml:"debug" json:"debug"`
